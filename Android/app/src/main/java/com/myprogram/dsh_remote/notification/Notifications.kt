@@ -9,6 +9,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -21,12 +23,14 @@ import com.myprogram.dsh_remote.service.NotificationWatchService
 
 /**
  * 通知渠道与通知构建（渠道 id 见 docs/ANDROID-BRIDGE.md §5）：
- * - `remote`：普通通知（回合完成 / 审批 / 提问 / 下载），可静音；
- * - `connection`：常驻通知服务，低优先级。
+ * - `remote`：普通通知（审批 / 提问 / 下载等），可静音；
+ * - `remote_reply`：agent 回复完成，高优先级、默认提示音 + 震动；
+ * - `connection`：常驻通知服务，低优先级、静默。
  */
 object Notifications {
 
     const val CHANNEL_REMOTE = "remote"
+    const val CHANNEL_REPLY = "remote_reply"
     const val CHANNEL_CONNECTION = "connection"
 
     const val ID_CONNECTION = 0x100
@@ -38,6 +42,9 @@ object Notifications {
 
     private const val PENDING_CONNECTION = 0x10
     private const val PENDING_SESSION_BASE = 0x700
+
+    /** 回复完成通知的震动节奏：立即 150ms，停 80ms，再 150ms。 */
+    private val REPLY_VIBRATION = longArrayOf(0, 150, 80, 150)
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -61,6 +68,26 @@ object Notifications {
             description = context.getString(R.string.notif_channel_remote_desc)
         }
         manager.createNotificationChannel(remote)
+        // 用户明确要求：每次 agent 回复完成都要有声音 + 震动提醒。
+        val reply = NotificationChannel(
+            CHANNEL_REPLY,
+            context.getString(R.string.notif_channel_reply),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = context.getString(R.string.notif_channel_reply_desc)
+            setShowBadge(true)
+            enableVibration(true)
+            vibrationPattern = REPLY_VIBRATION
+            enableLights(true)
+            lightColor = 0xFF3B82F6.toInt()
+            val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            setSound(sound, audioAttributes)
+        }
+        manager.createNotificationChannel(reply)
     }
 
     // ---- 统一发送（无通知权限时静默跳过） ----
@@ -128,26 +155,50 @@ object Notifications {
 
     // ---- 业务通知 ----
 
+    /**
+     * agent 回复完成通知：高优先级渠道（默认提示音 + 震动），标题为会话名，
+     * 正文为回复预览（≤120 字符），BigTextStyle 展开完整预览。
+     */
     fun turnNotification(
         context: Context,
         sessionId: String,
         sessionTitle: String?,
         reason: String?,
+        preview: String? = null,
     ): Notification {
-        val text = when (reason) {
-            "cancelled" -> context.getString(R.string.notif_turn_cancelled)
-            "error" -> context.getString(R.string.notif_turn_error)
-            else -> context.getString(R.string.notif_turn_done)
-        }
         val title = sessionTitle?.takeIf { it.isNotBlank() } ?: context.getString(R.string.app_name)
-        return NotificationCompat.Builder(context, CHANNEL_REMOTE)
+        val reasonText = when (reason) {
+            "cancelled" -> context.getString(R.string.notif_reply_reason_cancelled)
+            "error" -> context.getString(R.string.notif_reply_reason_error)
+            else -> context.getString(R.string.notif_reply_reason_done)
+        }
+        val content = preview?.trim()?.takeIf { it.isNotBlank() }
+        val shortText = when {
+            content == null -> reasonText
+            content.length <= 120 -> content
+            else -> content.take(120) + "…"
+        }
+        val bigText = if (content == null) {
+            reasonText
+        } else {
+            "$reasonText\n$content"
+        }
+        val builder = NotificationCompat.Builder(context, CHANNEL_REPLY)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentText(shortText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
+            .setWhen(System.currentTimeMillis())
             .setContentIntent(contentIntent(context, sessionId))
-            .build()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            // Android 8 以下没有渠道，震动节奏在 builder 上设置
+            builder.setVibrate(REPLY_VIBRATION)
+        }
+        return builder.build()
     }
 
     fun approvalNotification(
@@ -242,8 +293,9 @@ object Notifications {
         uri: Uri,
         mime: String?,
     ): Notification {
+        val resolvedMime = mime ?: FileDownloader.guessMime(name)
         val open = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime ?: FileDownloader.guessMime(name))
+            setDataAndType(uri, resolvedMime)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val pending = PendingIntent.getActivity(
@@ -255,6 +307,8 @@ object Notifications {
         return NotificationCompat.Builder(context, CHANNEL_REMOTE)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.notif_download_done, name))
+            .setContentText(context.getString(R.string.notif_download_done_text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()

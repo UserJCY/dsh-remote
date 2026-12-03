@@ -73,6 +73,24 @@ node --check plugin/index.js
 > `http://127.0.0.1:8765/m/?token=<token>#/session/<id>`（`cdp-probe` 可加 `--click` 检查弹层）。
 > 实时能力：`GET /api/v1/sessions/<id>/context`、`/composer`；`POST /sessions/<id>/commands {"line":"/compact"}`（异步 202，结果进转录）。
 
+### 真机 WebView 调试（2026-12 起常用）
+手机与电脑同一 Wi-Fi、开启无线调试后：
+```powershell
+$adb = 'F:\Android\SDK\platform-tools\adb.exe'
+& $adb connect <手机IP>:5555
+$appPid = ((& $adb -s <手机IP>:5555 shell "pidof com.myprogram.dsh_remote") -join '').Trim()
+& $adb -s <手机IP>:5555 forward tcp:9333 localabstract:webview_devtools_remote_$appPid
+# 页面列表（App 必须在前台，息屏/后台时 devtools 不应答）
+curl.exe -s http://127.0.0.1:9333/json/list
+# 直接执行 JS（表达式建议放文件，PowerShell 传参会吞引号）
+node tools/phone-eval.mjs "ws://127.0.0.1:9333/devtools/page/<id>" --file=expr.js
+# 截图（必须用 cmd 重定向，PowerShell 的 > 会破坏 PNG 字节）
+cmd /c "$adb -s <手机IP>:5555 exec-out screencap -p > shot.png"
+```
+- 踩坑：真机 WebView 把 `100vh/100dvh/100%` 解析为 0；布局高度一律用 index.html 写入的 `--app-height` px 变量，禁止裸 `vh` 单位（cdp-probe 有静态断言）。
+- 踩坑：CDP devtools 只在前台/亮屏时响应；WS 连接偶发超时，重试前先 `input keyevent KEYCODE_WAKEUP` + `am start`。
+- 真机验证时注意别 force-stop 用户正在用的 App（会丢失输入草稿）；安装 APK 后一般需重新打开 App 才能加载新 Web 资源。
+
 ### 插件状态检查
 - `cordis_inspect_query`（host/Config，`listConfigs` 不带 input）分页找 `dsh-remote` 行，确认状态。
 - 插件日志在 `C:\Users\Jerry\.dsh\logs\desktop-next.log`，搜 `[dsh-remote]`。
@@ -110,3 +128,4 @@ adb install -r <apk>
 - 审批/问卷是 waterfall：返回非 undefined 即短路桌面，接管策略必须可配置并实测。
 - `cordis_inspect_query` 带 `input` 参数在本 harness 会报错，查询目录类方法要省略 input。
 - PowerShell 里的 `ConvertFrom-Json` 对 UTF-8 文件偶尔误判编码，校验 JSON 用 `node -e "JSON.parse(fs.readFileSync(...))"` 更可靠。
+- **不要用 PowerShell `Get-Content -Raw | ... | Set-Content` 批量改 UTF-8 文档**（本机 PS 默认编码会把中文写成乱码/双重编码；改文档一律用编辑工具或 node 读写）。

@@ -12,7 +12,7 @@
  */
 import * as bridge from './bridge.js'
 import { renderMarkdown } from './markdown.js'
-import { esc, fmtBytes } from './util.js'
+import { esc, fmtBytes, startDownloadPill, updateDownloadPill, finishDownloadPill } from './util.js'
 
 /** 文本预览最多读取的字符数（约 512KB）。 */
 const TEXT_MAX_CHARS = 512 * 1024
@@ -515,17 +515,20 @@ async function downloadCurrentFile() {
   if (item === null || typeof item.url !== 'string' || item.url === '' || downloading) return
   downloading = true
   if (downloadBtn !== null) downloadBtn.disabled = true
+  const label = item.name !== undefined && item.name !== '' ? item.name : '文件'
+  const nativeDownload = bridge.hasMethod('download')
+  const pillId = startDownloadPill(label)
   try {
     const url = config.api !== null ? config.api.fileUrl(item.url) : item.url
-    await bridge.download({ url, filename: item.name ?? '', mime: item.mime ?? '' }, {
+    const result = await bridge.download({ url, filename: item.name ?? '', mime: item.mime ?? '' }, {
       onPhase: (payload) => {
-        if (payload.phase === 'start') config.showToast('开始下载')
-        else if (payload.phase === 'done') config.showToast('已保存到下载目录')
+        if (payload.phase === 'start') updateDownloadPill(pillId, { name: payload.filename || label })
+        else if (payload.phase === 'progress') updateDownloadPill(pillId, { percent: payload.percent })
       },
     })
-    if (!bridge.hasNative()) config.showToast('已开始下载')
-  } catch (error) {
-    config.showToast(error instanceof Error && error.message !== '' ? error.message : '下载失败')
+    finishDownloadPill(pillId, !nativeDownload || result === null ? 'browser' : 'done')
+  } catch {
+    finishDownloadPill(pillId, 'error')
   } finally {
     downloading = false
     if (downloadBtn !== null) downloadBtn.disabled = false

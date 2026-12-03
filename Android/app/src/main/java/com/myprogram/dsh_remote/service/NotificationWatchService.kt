@@ -10,7 +10,6 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.myprogram.dsh_remote.AppForeground
 import com.myprogram.dsh_remote.DshRemoteApp
 import com.myprogram.dsh_remote.NativeEventBus
 import com.myprogram.dsh_remote.R
@@ -60,6 +59,8 @@ class NotificationWatchService : Service() {
 
     private lateinit var store: PairingStore
     private val sessionTitles = ConcurrentHashMap<String, String>()
+    /** 每个会话最近一条回复预览（来自 sessions/session 快照的 lastPreview）。 */
+    private val sessionPreviews = ConcurrentHashMap<String, String>()
     private val approvalSessions = ConcurrentHashMap<String, String>()
     private val questionSessions = ConcurrentHashMap<String, String>()
 
@@ -183,6 +184,7 @@ class NotificationWatchService : Service() {
         currentConnection = conn
         currentConfig = config
         watchedSessionIds = emptySet()
+        sessionPreviews.clear()
         watchRequestJob?.cancel()
         Log.i(TAG, "sse connected ${config.baseUrl}")
         try {
@@ -241,11 +243,17 @@ class NotificationWatchService : Service() {
             "session" -> rememberSession(json.optJSONObject("session"))
 
             "turn" -> {
-                if (json.optString("state") == "ended" && !AppForeground.isForeground) {
+                // 用户要求：每次 agent 回复完成都要提醒（包含 App 在前台时）。
+                if (json.optString("state") == "ended") {
                     val sessionId = json.optString("sessionId")
                     if (sessionId.isNotBlank()) {
-                        Log.i(TAG, "turn ended session=$sessionId reason=${json.optString("reason")}")
-                        notifyTurn(sessionId, json.optString("reason", "complete"))
+                        val reason = json.optString("reason", "complete")
+                        Log.i(
+                            TAG,
+                            "turn ended session=$sessionId reason=$reason " +
+                                "preview=${sessionPreview(sessionId)?.length ?: 0}chars",
+                        )
+                        notifyTurn(sessionId, reason)
                     }
                 }
             }
@@ -350,10 +358,16 @@ class NotificationWatchService : Service() {
         val id = session.optString("id")
         if (id.isBlank()) return
         sessionTitles[id] = session.optString("title")
+        session.optString("lastPreview").trim().takeIf { it.isNotBlank() }?.let { preview ->
+            sessionPreviews[id] = preview
+        }
     }
 
     private fun sessionTitle(sessionId: String): String? =
         sessionTitles[sessionId]?.takeIf { it.isNotBlank() }
+
+    private fun sessionPreview(sessionId: String): String? =
+        sessionPreviews[sessionId]?.takeIf { it.isNotBlank() }
 
     // ---- 通知 ----
 
@@ -362,7 +376,13 @@ class NotificationWatchService : Service() {
             this,
             sessionId,
             Notifications.ID_TURN,
-            Notifications.turnNotification(this, sessionId, sessionTitle(sessionId), reason),
+            Notifications.turnNotification(
+                this,
+                sessionId,
+                sessionTitle(sessionId),
+                reason,
+                sessionPreview(sessionId),
+            ),
         )
     }
 

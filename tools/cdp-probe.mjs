@@ -9,6 +9,7 @@
  *                            [--eval="document.querySelectorAll('.session').length"]
  *                            [--click="<css selector>"] [--full-page] [--touch-scroll] [--anchor-test] [--preview-test] [--subagent-test]
  *                            [--context-test] [--composer-test] [--composer-degrade-test]
+ *                            [--download-pill-test] [--spinner-test] [--dark]
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -23,7 +24,7 @@ const CHROME_CANDIDATES = [
 /**
  * Parse CLI arguments.
  * @param {string[]} argv process arguments after node/script.
- * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean, contextTest: boolean, composerTest: boolean, composerDegradeTest: boolean }} options.
+ * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean, contextTest: boolean, composerTest: boolean, composerDegradeTest: boolean, downloadPillTest: boolean, spinnerTest: boolean, dark: boolean }} options.
  */
 function parseArgs(argv) {
   const options = {
@@ -43,6 +44,9 @@ function parseArgs(argv) {
     contextTest: false,
     composerTest: false,
     composerDegradeTest: false,
+    downloadPillTest: false,
+    spinnerTest: false,
+    dark: false,
   }
   for (const arg of argv.slice(1)) {
     const [key, ...rest] = arg.split('=')
@@ -62,9 +66,67 @@ function parseArgs(argv) {
     else if (key === '--context-test') options.contextTest = true
     else if (key === '--composer-test') options.composerTest = true
     else if (key === '--composer-degrade-test') options.composerDegradeTest = true
+    else if (key === '--download-pill-test') options.downloadPillTest = true
+    else if (key === '--spinner-test') options.spinnerTest = true
+    else if (key === '--dark') options.dark = true
   }
   return options
 }
+
+// 静态回归：真机 Android WebView 的 vh/dvh/svh/lvh 会解析成 0，布局尺寸必须走 --app-height。
+// 允许 `var(--app-height, 100dvh)` 里的 fallback，其余裸视口单位一律报错。
+try {
+  const css = fs.readFileSync(path.resolve('plugin/mobile/app.css'), 'utf8')
+  const stripped = css.replace(/var\(--app-height,\s*[^)]*\)/g, 'VAR')
+  const rawUnits = [...stripped.matchAll(/(\d*\.?\d+)(vh|dvh|svh|lvh)\b/g)].map((match) => match[0])
+  console.log('CSS-VIEWPORT-UNITS:', JSON.stringify({ count: rawUnits.length, units: rawUnits.slice(0, 10) }))
+  if (rawUnits.length > 0) {
+    console.error(`CSS FAILED: app.css 存在裸视口单位 ${rawUnits.join(', ')}（真机会解析成 0，请用 var(--app-height, 100dvh)）`)
+    process.exitCode = 1
+  }
+} catch (error) {
+  console.error('CSS FAILED: 读取 plugin/mobile/app.css 失败', String(error?.message ?? error))
+  process.exitCode = 1
+}
+
+/** 模拟 Android 原生桥：boot 时 window.DshRemote 提供 download，事件走 window.DshRemoteNative.emit。 */
+const FAKE_NATIVE_SCRIPT = `(() => {
+  if (!window.DshRemote) {
+    window.DshRemote = {
+      getEnvironment() {
+        return JSON.stringify({ app: 'android', platform: 'android', appVersion: '1.0', sdkInt: 34, deviceName: 'Xiaomi 25060RK16C', deviceId: 'fake-device', baseUrl: location.origin, paired: true, dark: true, notifications: false })
+      },
+      getPairing() {
+        return JSON.stringify({ baseUrl: location.origin, token: 'mock-token', deviceId: 'fake-device', deviceName: 'Xiaomi 25060RK16C' })
+      },
+      isNotificationWatchRunning() { return false },
+      hasPdfRenderer() { return true },
+      download(requestId, payloadJson) {
+        const args = JSON.parse(payloadJson || '{}')
+        window.__fakeDownloadCalls = (window.__fakeDownloadCalls || 0) + 1
+        const emit = (phase, percent) => {
+          try {
+            window.DshRemoteNative.emit('download', JSON.stringify({ requestId, ok: true, phase, percent, filename: args.filename }))
+          } catch (error) {}
+        }
+        setTimeout(() => emit('start', 0), 120)
+        setTimeout(() => emit('progress', 15), 450)
+        setTimeout(() => emit('progress', 45), 950)
+        setTimeout(() => emit('done', 100), 1750)
+      },
+    }
+  }
+  if (!window.DshRemoteNative) {
+    window.DshRemoteNative = {
+      emit(type, payloadJson) {
+        let payload = {}
+        try { payload = JSON.parse(payloadJson || '{}') } catch (error) {}
+        window.dispatchEvent(new CustomEvent('dsh-native', { detail: { type, payload } }))
+      },
+    }
+  }
+  window.__fakeDownloadCalls = 0
+})()`
 
 /**
  * Wait for a condition with timeout.
@@ -185,7 +247,8 @@ try {
   if (wsEndpoint === '') throw new Error('Chrome did not expose DevTools endpoint')
   const port = Number(new URL(wsEndpoint).port)
 
-  const createResponse = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(options.url)}`, { method: 'PUT' })
+  const initialUrl = options.downloadPillTest ? 'about:blank' : options.url
+  const createResponse = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(initialUrl)}`, { method: 'PUT' })
   const target = await createResponse.json()
   const socket = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
@@ -204,6 +267,13 @@ try {
     deviceScaleFactor: options.scale,
     mobile: true,
   })
+  if (options.dark) {
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
+  }
+  if (options.downloadPillTest) {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: FAKE_NATIVE_SCRIPT })
+    cdp.events.length = 0
+  }
   await cdp.send('Page.navigate', { url: options.url })
   await waitFor(() => cdp.events.some((event) => event.method === 'Page.loadEventFired'), 15000)
   await new Promise((resolve) => setTimeout(resolve, options.wait))
@@ -264,12 +334,23 @@ try {
       expression: `(() => {
         const sheet = document.querySelector('.ctx-sheet')
         if (!sheet) return { open: false }
+        const track = sheet.querySelector('.ctx-bar')
+        const segs = [...sheet.querySelectorAll('.ctx-bar-seg')]
+        const trackWidth = track ? track.getBoundingClientRect().width : 0
+        const coloredWidth = segs.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0)
+        const percentText = sheet.querySelector('.ctx-headline-percent')?.textContent?.trim() ?? ''
+        const percentValue = Number(percentText.replace('%', ''))
         return {
           open: true,
           title: sheet.querySelector('.sheet-title')?.textContent?.trim() ?? '',
           headline: sheet.querySelector('.ctx-headline')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+          percentText,
           figures: sheet.querySelector('.ctx-figures')?.textContent?.trim() ?? '',
-          segments: sheet.querySelectorAll('.ctx-bar-seg').length,
+          capacity: sheet.querySelector('.ctx-capacity')?.textContent?.trim() ?? '',
+          segments: segs.length,
+          coloredRatio: trackWidth > 0 ? coloredWidth / trackWidth : null,
+          expectedWidth: trackWidth > 0 && Number.isFinite(percentValue) ? (trackWidth * percentValue) / 100 : null,
+          widthDelta: trackWidth > 0 && Number.isFinite(percentValue) ? Math.abs(coloredWidth - (trackWidth * percentValue) / 100) : null,
           rows: [...sheet.querySelectorAll('.ctx-row')].map((node) => node.textContent?.replace(/\\s+/g, ' ').trim() ?? ''),
           note: sheet.querySelector('.ctx-note')?.textContent?.trim() ?? ''
         }
@@ -292,6 +373,18 @@ try {
       }
       if (sheet.segments !== 3) {
         console.error(`CONTEXT FAILED: breakdown 分段条应为 3 段，实际 ${sheet.segments}`)
+        process.exitCode = 1
+      }
+      if (String(sheet.capacity).includes('上限') === false) {
+        console.error('CONTEXT FAILED: 面板缺少「上限 <容量>」提示')
+        process.exitCode = 1
+      }
+      if (typeof sheet.coloredRatio !== 'number' || Math.abs(sheet.coloredRatio - Number(String(sheet.percentText).replace('%', '')) / 100) > 0.02) {
+        console.error(`CONTEXT FAILED: 彩色段总宽应等于 headline 百分比，实际 ${String(sheet.coloredRatio)}（${String(sheet.percentText)}）`)
+        process.exitCode = 1
+      }
+      if (typeof sheet.widthDelta !== 'number' || sheet.widthDelta > 1.5) {
+        console.error(`CONTEXT FAILED: 彩色段总宽与 trackWidth*percent/100 误差过大（${String(sheet.widthDelta)}px）`)
         process.exitCode = 1
       }
       if (sheet.rows.length !== 3) {
@@ -339,6 +432,62 @@ try {
     await capture('context-sheet-live.png')
     await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.ctx-sheet .sheet-cancel')?.click()`, returnByValue: true })
     await new Promise((resolve) => setTimeout(resolve, 200))
+    // 无 breakdown（s_2，45%）：长条应只有一个强调色段，宽度按容量百分比，而不是占满整条。
+    await cdp.send('Runtime.evaluate', { expression: `(location.hash = '#/session/s_2', true)`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 4200))
+    const meterNoBreakdown = await cdp.send('Runtime.evaluate', {
+      expression: `(() => ({
+        percent: document.querySelector('.ctx-percent')?.textContent?.trim() ?? null,
+        meter: document.querySelector('.ctx-meter') !== null
+      }))()`,
+      returnByValue: true,
+    })
+    console.log('CONTEXT-METER-NO-BREAKDOWN:', JSON.stringify(meterNoBreakdown.result?.value ?? null))
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.ctx-meter')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    const noBreakdownSheet = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const sheet = document.querySelector('.ctx-sheet')
+        if (!sheet) return { open: false }
+        const track = sheet.querySelector('.ctx-bar')
+        const segs = [...sheet.querySelectorAll('.ctx-bar-seg')]
+        const trackWidth = track ? track.getBoundingClientRect().width : 0
+        const coloredWidth = segs.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0)
+        return {
+          open: true,
+          segments: segs.length,
+          segmentClasses: segs.map((node) => node.className),
+          coloredRatio: trackWidth > 0 ? coloredWidth / trackWidth : null,
+          widthDelta: trackWidth > 0 ? Math.abs(coloredWidth - trackWidth * 0.45) : null,
+          capacity: sheet.querySelector('.ctx-capacity')?.textContent?.trim() ?? '',
+          figures: sheet.querySelector('.ctx-figures')?.textContent?.trim() ?? ''
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const noBreakdown = noBreakdownSheet.result?.value ?? null
+    console.log('CONTEXT-SHEET-NO-BREAKDOWN:', JSON.stringify(noBreakdown))
+    if (noBreakdown === null || noBreakdown.open !== true || noBreakdown.segments !== 1) {
+      console.error('CONTEXT FAILED: 无 breakdown 时应只有一段按 percent 的强调色段')
+      process.exitCode = 1
+    } else {
+      if (noBreakdown.segmentClasses.some((name) => name.includes('is-accent')) === false) {
+        console.error('CONTEXT FAILED: 无 breakdown 的段不是强调色')
+        process.exitCode = 1
+      }
+      if (typeof noBreakdown.coloredRatio !== 'number' || Math.abs(noBreakdown.coloredRatio - 0.45) > 0.02) {
+        console.error(`CONTEXT FAILED: 无 breakdown 的长条宽度应约 45%，实际 ${String(noBreakdown.coloredRatio)}`)
+        process.exitCode = 1
+      }
+      if (typeof noBreakdown.widthDelta !== 'number' || noBreakdown.widthDelta > 1.5) {
+        console.error(`CONTEXT FAILED: 无 breakdown 的长条宽度误差过大（${String(noBreakdown.widthDelta)}px）`)
+        process.exitCode = 1
+      }
+    }
+    await capture('context-sheet-no-breakdown.png')
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.ctx-sheet .sheet-cancel')?.click()`, returnByValue: true })
+    await cdp.send('Runtime.evaluate', { expression: `(location.hash = '#/session/s_1', true)`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 2500))
   }
   if (options.composerTest) {
     // 输入区指令/技能入口（PROTOCOL §2.10 / §2.11 / §7.11）。
@@ -437,6 +586,27 @@ try {
         console.error('COMPOSER FAILED: 目录已加载完仍显示加载骨架')
         process.exitCode = 1
       }
+    }
+    // 真机 WebView 的 vh 会解析成 0：用 --app-height:600px 覆盖后，弹层主体仍必须有高度。
+    const appHeightResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const body = document.querySelector('.tools-sheet-panel .sheet-body')
+        if (!body) return { ok: false }
+        const previous = document.documentElement.style.getPropertyValue('--app-height')
+        document.documentElement.style.setProperty('--app-height', '600px')
+        const height = Math.round(body.getBoundingClientRect().height)
+        const maxHeight = getComputedStyle(body).maxHeight
+        if (previous === '') document.documentElement.style.removeProperty('--app-height')
+        else document.documentElement.style.setProperty('--app-height', previous)
+        return { ok: true, height, maxHeight }
+      })()`,
+      returnByValue: true,
+    })
+    const appHeight = appHeightResult.result?.value ?? null
+    console.log('COMPOSER-APPHEIGHT:', JSON.stringify(appHeight))
+    if (appHeight === null || appHeight.ok !== true || typeof appHeight.height !== 'number' || appHeight.height <= 40) {
+      console.error('COMPOSER FAILED: --app-height:600px 时指令/技能弹层主体高度不足（vh=0 真机会空）')
+      process.exitCode = 1
     }
     await capture('composer-picker.png')
     // 技能在弹层底部：滚动到底部应可达，点选后插入 `/name `（带尾空格、光标置尾）。
@@ -648,6 +818,184 @@ try {
       process.exitCode = 1
     }
     await capture('composer-degrade-fetch-fail.png')
+  }
+  if (options.spinnerTest) {
+    // 运行中指示器：turn started 立即出现 spinner；turn ended 消失；思考默认收起。
+    const triggerResult = await cdp.send('Runtime.evaluate', {
+      expression: `fetch('/api/v1/mock/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer mock-token' },
+        body: JSON.stringify({ sessionId: 's_3' })
+      }).then((response) => response.status)`,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    const triggerStatus = triggerResult.result?.value ?? null
+    if (triggerStatus !== 202) {
+      console.error(`SPINNER FAILED: mock 直接流式回合启动失败（status=${String(triggerStatus)}）`)
+      process.exitCode = 1
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      const runningState = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const indicator = document.getElementById('running-indicator')
+          const spinner = document.querySelector('.running-indicator .running-spinner')
+          return {
+            indicator: indicator !== null,
+            label: indicator?.querySelector('.running-label')?.textContent?.trim() ?? '',
+            spinner: spinner !== null,
+            legacyMeta: document.querySelectorAll('.msg-meta.is-streaming').length,
+            reasoningCount: document.querySelectorAll('details.reasoning').length,
+            reasoningOpen: document.querySelectorAll('details.reasoning[open]').length,
+            stopVisible: document.getElementById('stop-btn')?.hidden === false
+          }
+        })()`,
+        returnByValue: true,
+      })
+      const running = runningState.result?.value ?? null
+      console.log('SPINNER-RUNNING:', JSON.stringify(running))
+      if (running === null || running.indicator !== true || running.spinner !== true || String(running.label).includes('正在处理') === false) {
+        console.error('SPINNER FAILED: 回合运行中，最新消息位置没有 spinner + 正在处理…')
+        process.exitCode = 1
+      }
+      if (running !== null && running.legacyMeta !== 0) {
+        console.error(`SPINNER FAILED: 仍然存在旧的「生成中」小字（${running.legacyMeta} 处）`)
+        process.exitCode = 1
+      }
+      await capture('running-spinner.png')
+      await cdp.send('Runtime.evaluate', { expression: `document.getElementById('stop-btn')?.click()`, returnByValue: true })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      const idleState = await cdp.send('Runtime.evaluate', {
+        expression: `(() => ({
+          indicator: document.getElementById('running-indicator') !== null,
+          status: document.getElementById('session-sub')?.textContent?.trim() ?? '',
+          stopVisible: document.getElementById('stop-btn')?.hidden === false
+        }))()`,
+        returnByValue: true,
+      })
+      const idle = idleState.result?.value ?? null
+      console.log('SPINNER-IDLE:', JSON.stringify(idle))
+      if (idle === null || idle.indicator !== false) {
+        console.error('SPINNER FAILED: turn 结束后运行指示器没有消失')
+        process.exitCode = 1
+      }
+      await capture('running-idle.png')
+      // 历史里的 reasoning 默认收起且不显示内容。
+      await cdp.send('Runtime.evaluate', { expression: `(location.hash = '#/session/s_1', true)`, returnByValue: true })
+      await new Promise((resolve) => setTimeout(resolve, 3200))
+      const reasoningState = await cdp.send('Runtime.evaluate', {
+        expression: `(() => ({
+          count: document.querySelectorAll('details.reasoning').length,
+          open: document.querySelectorAll('details.reasoning[open]').length,
+          summary: document.querySelector('details.reasoning summary')?.textContent?.trim() ?? ''
+        }))()`,
+        returnByValue: true,
+      })
+      const reasoning = reasoningState.result?.value ?? null
+      console.log('REASONING-COLLAPSED:', JSON.stringify(reasoning))
+      if (reasoning === null || reasoning.count < 1 || reasoning.open !== 0) {
+        console.error('SPINNER FAILED: 思考块没有默认收起')
+        process.exitCode = 1
+      }
+      await capture('reasoning-collapsed.png')
+    }
+  }
+  if (options.downloadPillTest) {
+    // 下载提示浮标：模拟原生桥 emit start/progress/done，断言开始 → 下载中 45% → 已下载。
+    const readPill = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const root = document.getElementById('download-pill-root')
+          if (!root || root.hidden) return { visible: false }
+          const pill = root.querySelector('.download-pill')
+          return {
+            visible: true,
+            status: (pill?.className ?? '').replace('download-pill', '').trim(),
+            text: pill?.querySelector('.download-pill-text')?.textContent?.trim() ?? '',
+            percent: pill?.querySelector('.download-pill-percent')?.textContent?.trim() ?? '',
+            note: pill?.querySelector('.download-pill-note')?.textContent?.trim() ?? '',
+            count: pill?.querySelector('.download-pill-count')?.textContent?.trim() ?? '',
+            barWidth: pill?.querySelector('.download-pill-bar i')?.getBoundingClientRect().width ?? 0
+          }
+        })()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    // 打开 mock 会话里的文件预览，点预览页下载图标（preview.js 路径）。
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.file-card')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 2200))
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-preview-action="download"]')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    const pillStart = await readPill()
+    console.log('DOWNLOAD-PILL-START:', JSON.stringify(pillStart))
+    await capture('download-pill-start.png')
+    if (pillStart === null || pillStart.visible !== true || (String(pillStart.text).includes('开始下载') === false && String(pillStart.text).includes('下载中') === false)) {
+      console.error('DOWNLOAD FAILED: 点击下载后没有出现「开始下载/下载中」浮标')
+      process.exitCode = 1
+    }
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    const pillProgress = await readPill()
+    console.log('DOWNLOAD-PILL-PROGRESS:', JSON.stringify(pillProgress))
+    await capture('download-pill-progress.png')
+    if (pillProgress === null || pillProgress.visible !== true || String(pillProgress.text).includes('下载中') === false || String(pillProgress.percent).includes('%') === false) {
+      console.error('DOWNLOAD FAILED: 下载进度阶段没有显示「下载中 …%」')
+      process.exitCode = 1
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2200))
+    const pillDone = await readPill()
+    console.log('DOWNLOAD-PILL-DONE:', JSON.stringify(pillDone))
+    await capture('download-pill-done.png')
+    if (pillDone === null || pillDone.visible !== true || String(pillDone.text).includes('已下载') === false || String(pillDone.note).includes('下载') === false) {
+      console.error('DOWNLOAD FAILED: 下载完成后没有显示「已下载…已保存到手机下载目录」')
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-preview-action="close"]')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    // 浏览器降级：移除原生 download 后走 <a download>，浮标提示浏览器下载。
+    await cdp.send('Runtime.evaluate', { expression: `(window.DshRemote && (delete window.DshRemote.download), true)`, returnByValue: true })
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.file-card')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-preview-action="download"]')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const pillBrowser = await readPill()
+    console.log('DOWNLOAD-PILL-BROWSER:', JSON.stringify(pillBrowser))
+    await capture('download-pill-browser.png')
+    if (pillBrowser === null || pillBrowser.visible !== true || String(pillBrowser.text).includes('浏览器已开始下载') === false) {
+      console.error('DOWNLOAD FAILED: 浏览器降级没有提示「浏览器已开始下载」')
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-preview-action="close"]')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    // app.js onDownload 路径（图片大图「保存」）也使用同一浮标。
+    const lightboxOpen = await cdp.send('Runtime.evaluate', {
+      expression: `(() => { const image = document.querySelector('[data-action="open-image"]'); if (!image) return false; image.click(); return true })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    if (lightboxOpen.result?.value === true) {
+      await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-lightbox-action="save"]')?.click()`, returnByValue: true })
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      const pillLightbox = await readPill()
+      console.log('DOWNLOAD-PILL-LIGHTBOX:', JSON.stringify(pillLightbox))
+      await capture('download-pill-lightbox.png')
+      if (pillLightbox === null || pillLightbox.visible !== true || String(pillLightbox.text).includes('下载') === false) {
+        console.error('DOWNLOAD FAILED: 大图「保存」没有使用下载浮标')
+        process.exitCode = 1
+      }
+      // 并发：再点一次保存，浮标应显示「N 个下载」。
+      await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-lightbox-action="save"]')?.click()`, returnByValue: true })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const pillConcurrent = await readPill()
+      console.log('DOWNLOAD-PILL-CONCURRENT:', JSON.stringify(pillConcurrent))
+      if (pillConcurrent === null || pillConcurrent.visible !== true || String(pillConcurrent.count).includes('个下载') === false) {
+        console.error('DOWNLOAD FAILED: 并发下载时浮标没有显示「N 个下载」')
+        process.exitCode = 1
+      }
+    } else {
+      console.error('DOWNLOAD FAILED: mock 页面没有可点开的图片（无法验证大图保存路径）')
+      process.exitCode = 1
+    }
   }
   if (options.anchorTest) {
     // 链接回归：同源文件链接必须 preventDefault 后打开应用内预览（[data-preview]），
@@ -1291,7 +1639,7 @@ try {
   fs.writeFileSync(options.out, Buffer.from(screenshot.data, 'base64'))
   console.log('TEXT:', JSON.stringify(String(textResult.result?.value ?? '').slice(0, 1200)))
   console.log('SCREENSHOT:', options.out)
-  if (options.contextTest || options.composerTest) {
+  if (options.contextTest || options.composerTest || options.spinnerTest || options.downloadPillTest) {
     const runtimeErrors = cdp.events.filter((event) => event.method === 'Runtime.exceptionThrown'
       || (event.method === 'Runtime.consoleAPICalled' && event.params?.type === 'error'))
     const logErrors = cdp.events.filter((event) => event.method === 'Log.entryAdded' && event.params?.entry?.level === 'error' && event.params?.entry?.source !== 'network')

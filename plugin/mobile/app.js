@@ -16,7 +16,7 @@ import * as bridge from './js/bridge.js'
 import * as cache from './js/cache.js'
 import * as views from './js/views.js'
 import { initPreview, openFilePreview, closeFilePreview } from './js/preview.js'
-import { esc, debounce, fmtTime } from './js/util.js'
+import { esc, debounce, fmtTime, startDownloadPill, updateDownloadPill, finishDownloadPill, clearDownloadPills } from './js/util.js'
 
 const appEl = /** @type {HTMLElement} */ (document.getElementById('app'))
 const overlayRoot = /** @type {HTMLElement} */ (document.getElementById('overlay-root'))
@@ -1064,6 +1064,7 @@ function updateSessionHeader() {
   document.title = session?.title ? `${session.title} · DSH 远程` : 'DSH 远程'
   renderContextMeter()
   updateComposerToolsButton()
+  updateRunningIndicator()
 }
 
 /** @returns {void} 更新连接状态相关的 DOM */
@@ -1079,12 +1080,19 @@ function updateConnectionUI() {
   if (listSub !== null) listSub.innerHTML = views.connectionIndicatorHtml(state)
 }
 
+/** @returns {void} 更新文档流末尾的运行状态指示 */
+function updateRunningIndicator() {
+  const slot = document.getElementById('running-indicator-slot')
+  if (slot === null) return
+  const html = views.runningIndicatorHtml(state)
+  if (slot.innerHTML !== html) slot.innerHTML = html
+}
+
 /**
  * 更新顶栏上下文小圆环。
  * @returns {void}
  */
-function renderContextMeter() {
-  const slot = document.getElementById('context-meter-slot')
+function renderContextMeter() {  const slot = document.getElementById('context-meter-slot')
   if (slot === null) return
   const html = views.contextMeterHtml(state)
   if (slot.innerHTML !== html) slot.innerHTML = html
@@ -1618,6 +1626,7 @@ let routeEpoch = 0
 /** @returns {void} 进入当前 hash 对应的路由 */
 function enterRoute() {
   closeFilePreview()
+  clearDownloadPills()
   routeEpoch += 1
   const epoch = routeEpoch
   const next = parseHash()
@@ -2783,16 +2792,22 @@ function setCardState(card, text) {
  */
 async function onDownload(url, name, mime) {
   if (url === '') return
+  const label = name !== '' ? name : '文件'
+  const nativeDownload = bridge.hasMethod('download')
+  const pillId = startDownloadPill(label)
   try {
-    await bridge.download({ url, filename: name, mime }, {
+    const result = await bridge.download({ url, filename: name, mime }, {
       onPhase: (payload) => {
-        if (payload.phase === 'start') showToast('开始下载')
-        else if (payload.phase === 'done') showToast('已保存到下载目录')
+        if (payload.phase === 'start') {
+          updateDownloadPill(pillId, { name: payload.filename || label })
+        } else if (payload.phase === 'progress') {
+          updateDownloadPill(pillId, { percent: payload.percent })
+        }
       },
     })
-    if (!bridge.hasNative()) showToast('已开始下载')
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : '下载失败')
+    finishDownloadPill(pillId, !nativeDownload || result === null ? 'browser' : 'done')
+  } catch {
+    finishDownloadPill(pillId, 'error')
   }
 }
 

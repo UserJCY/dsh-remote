@@ -400,20 +400,31 @@ export function contextSheetHtml(state) {
   const percent = Math.max(0, Math.min(100, Math.round(Number(context.percent) || 0)))
   const used = Number(context.projectedTokens ?? context.pressureTokens ?? context.usedTokens)
   const windowSize = Number(context.contextWindow)
+  const hasWindow = Number.isFinite(windowSize) && windowSize > 0
   const breakdown = context.breakdown !== null && typeof context.breakdown === 'object' ? context.breakdown : null
   const systemTokens = Number(breakdown?.systemTokens)
   const toolsTokens = Number(breakdown?.toolsTokens)
   const messageTokens = Number(breakdown?.messageTokens)
   const total = [systemTokens, toolsTokens, messageTokens].filter((value) => Number.isFinite(value) && value > 0).reduce((sum, value) => sum + value, 0)
-  const bar = total > 0
-    ? [
-        '<div class="ctx-bar" aria-hidden="true">',
-        `<span class="ctx-bar-seg is-system" style="width:${((systemTokens || 0) / total * 100).toFixed(2)}%"></span>`,
-        `<span class="ctx-bar-seg is-tools" style="width:${((toolsTokens || 0) / total * 100).toFixed(2)}%"></span>`,
-        `<span class="ctx-bar-seg is-messages" style="width:${((messageTokens || 0) / total * 100).toFixed(2)}%"></span>`,
-        '</div>',
-      ].join('')
-    : ''
+  // 长条轨道 = 上下文容量（100%）；彩色段总和 = 当前用量 percent（与桌面端一致），
+  // 按 breakdown 构成比例分配（breakdown 是启发式，可能小于 usedTokens）。
+  let bar
+  if (total > 0) {
+    const widthOf = (value) => Math.min(100, Math.max(0, (percent * (Number(value) || 0)) / total)).toFixed(2)
+    bar = [
+      '<div class="ctx-bar" aria-hidden="true">',
+      `<span class="ctx-bar-seg is-system" style="width:${widthOf(systemTokens)}%"></span>`,
+      `<span class="ctx-bar-seg is-tools" style="width:${widthOf(toolsTokens)}%"></span>`,
+      `<span class="ctx-bar-seg is-messages" style="width:${widthOf(messageTokens)}%"></span>`,
+      '</div>',
+    ].join('')
+  } else {
+    bar = [
+      '<div class="ctx-bar" aria-hidden="true">',
+      `<span class="ctx-bar-seg is-accent" style="width:${percent}%"></span>`,
+      '</div>',
+    ].join('')
+  }
   const rows = []
   const row = (label, value, tone) => {
     if (!Number.isFinite(value) || value < 0) return
@@ -425,7 +436,7 @@ export function contextSheetHtml(state) {
   return [
     '<div class="ctx-sheet-body">',
     '<div class="ctx-headline"><span class="ctx-headline-label">上下文已用</span><span class="ctx-headline-percent">' + percent + '%</span></div>',
-    `<div class="ctx-figures">~${fmtTokens(used)} / ${Number.isFinite(windowSize) && windowSize > 0 ? fmtTokens(windowSize) : '—'}</div>`,
+    `<div class="ctx-figures-row"><span class="ctx-figures">~${fmtTokens(used)} / ${hasWindow ? fmtTokens(windowSize) : '—'}</span>${hasWindow ? `<span class="ctx-capacity">上限 ${fmtTokens(windowSize)}</span>` : ''}</div>`,
     bar,
     rows.length > 0 ? `<div class="ctx-rows">${rows.join('')}</div>` : '',
     '<div class="ctx-note">估算值</div>',
@@ -480,6 +491,34 @@ export function readonlyNoteHtml(state) {
 }
 
 /**
+ * 最新消息位置的运行状态指示（处理中 spinner / 等待审批 / 等待回答）。
+ * @param {State} state 状态
+ * @returns {string} HTML
+ */
+export function runningIndicatorHtml(state) {
+  const session = state.session ?? state.sessionSummary
+  const status = session?.status ?? 'idle'
+  if (status === 'running') {
+    return [
+      '<div class="running-indicator" id="running-indicator" role="status" aria-live="polite">',
+      '<span class="running-spinner" aria-hidden="true"></span>',
+      '<span class="running-label">正在处理…</span>',
+      '</div>',
+    ].join('')
+  }
+  if (status === 'waiting_approval' || status === 'waiting_question') {
+    const label = status === 'waiting_approval' ? '等待审批' : '等待回答'
+    return [
+      '<div class="running-indicator is-waiting" id="running-indicator" role="status">',
+      '<span class="running-wait-dot" aria-hidden="true"></span>',
+      `<span class="running-label">${label}</span>`,
+      '</div>',
+    ].join('')
+  }
+  return ''
+}
+
+/**
  * 整页对话视图（消息与卡片随后由 app.js 填充）。
  * @param {State} state 状态
  * @returns {string} HTML
@@ -494,6 +533,7 @@ export function sessionPage(state) {
     '<div class="doc-inner" id="doc-inner">',
     '<div class="load-earlier-slot" id="load-earlier-slot"></div>',
     `<div class="messages" id="messages">${messagesHtml(state)}</div>`,
+    `<div class="running-indicator-slot" id="running-indicator-slot">${runningIndicatorHtml(state)}</div>`,
     `<div class="pending-slot" id="pending-slot">${pendingHtml(state)}</div>`,
     '<div class="doc-end"></div>',
     '</div>',
@@ -676,9 +716,8 @@ export function toolRunSegmentHtml(item, state) {
     }
     parts.push(blockHtml(block, item, state, index, blocks))
   })
-  if (item.status === 'streaming') parts.push('<div class="msg-meta is-streaming">生成中</div>')
-  else if (item.status === 'cancelled') parts.push('<div class="msg-meta">已中断</div>')
-  else {
+  if (item.status === 'cancelled') parts.push('<div class="msg-meta">已中断</div>')
+  else if (item.status !== 'streaming') {
     const meta = metaHtml(item)
     if (meta !== '') parts.push(meta)
   }
@@ -769,11 +808,10 @@ export function messageInnerHtml(item, state) {
     parts.push(blockHtml(block, item, state, index, blocks))
     index += 1
   }
-  if (status === 'streaming') parts.push('<div class="msg-meta is-streaming">生成中</div>')
-  else if (status === 'cancelled') parts.push('<div class="msg-meta">已中断</div>')
+  if (status === 'cancelled') parts.push('<div class="msg-meta">已中断</div>')
   else if (status === 'error' && item.local === true) {
     parts.push(`<div class="msg-meta is-error">未发送 <button type="button" class="link-btn" data-action="retry-send" data-id="${esc(item.id)}">重试</button></div>`)
-  } else {
+  } else if (status !== 'streaming') {
     const meta = metaHtml(item)
     if (meta !== '') parts.push(meta)
   }
@@ -855,7 +893,7 @@ function blockHtml(block, item, state, index, blocks) {
       const running = item.status === 'streaming' && index === blocks.length - 1
       const duration = block.durationMs ? fmtDuration(block.durationMs) : ''
       return [
-        `<details class="reasoning"${running ? ' open' : ''}>`,
+        '<details class="reasoning">',
         `<summary><span class="reasoning-title">${running ? '思考中' : '思考'}</span>${duration === '' ? '' : `<span class="reasoning-time">${esc(duration)}</span>`}</summary>`,
         `<div class="reasoning-body md">${renderMarkdown(String(block.text ?? ''))}</div>`,
         '</details>',

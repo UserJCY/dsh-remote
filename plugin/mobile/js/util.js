@@ -196,3 +196,127 @@ export function toolStatusInfo(status) {
     default: return { mark: '·', tone: 'muted' }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 下载提示浮标（原生下载与浏览器降级共用，覆盖在预览/弹层之上）
+// ---------------------------------------------------------------------------
+
+/** @type {{ root: HTMLElement | null, seq: number, pills: Map<number, Record<string, any>> }} */
+const downloadPills = { root: null, seq: 0, pills: new Map() }
+
+/** @returns {HTMLElement} 浮标容器 */
+function downloadPillRoot() {
+  if (downloadPills.root !== null && downloadPills.root.isConnected) return downloadPills.root
+  const root = document.createElement('div')
+  root.id = 'download-pill-root'
+  root.hidden = true
+  document.body.appendChild(root)
+  downloadPills.root = root
+  return root
+}
+
+/** @returns {void} 重绘下载浮标（并发时展示最新一条 + 数量） */
+function renderDownloadPill() {
+  const root = downloadPillRoot()
+  const entries = [...downloadPills.pills.values()]
+  if (entries.length === 0) {
+    root.hidden = true
+    root.replaceChildren()
+    return
+  }
+  const entry = entries[entries.length - 1]
+  const count = entries.length > 1 ? `<span class="download-pill-count">· ${entries.length} 个下载</span>` : ''
+  let icon = '<span class="download-pill-spinner" aria-hidden="true"></span>'
+  let text = `开始下载：${entry.name}`
+  let note = ''
+  let bar = ''
+  if (entry.status === 'progress') {
+    const percent = Math.max(0, Math.min(100, Math.round(Number(entry.percent) || 0)))
+    text = `下载中：${entry.name}`
+    note = `<span class="download-pill-percent">${percent}%</span>`
+    bar = `<span class="download-pill-bar"><i style="width:${percent}%"></i></span>`
+  } else if (entry.status === 'done') {
+    icon = '<span class="download-pill-check" aria-hidden="true">✓</span>'
+    text = `已下载：${entry.name}`
+    note = '<span class="download-pill-note">已保存到手机「下载」目录</span>'
+  } else if (entry.status === 'error') {
+    icon = '<span class="download-pill-error" aria-hidden="true">!</span>'
+    text = `下载失败：${entry.name}`
+  } else if (entry.status === 'browser') {
+    icon = '<span class="download-pill-check" aria-hidden="true">✓</span>'
+    text = `浏览器已开始下载：${entry.name}`
+    note = '<span class="download-pill-note">可在下载列表查看</span>'
+  }
+  root.innerHTML = [
+    `<div class="download-pill is-${entry.status}">`,
+    `<span class="download-pill-icon">${icon}</span>`,
+    '<span class="download-pill-body">',
+    `<span class="download-pill-line"><span class="download-pill-text">${esc(text)}</span>${note}${count}</span>`,
+    bar,
+    '</span>',
+    '</div>',
+  ].join('')
+  root.hidden = false
+}
+
+/**
+ * 开始一次下载提示。
+ * @param {string} name 文件名
+ * @returns {number} 提示 id
+ */
+export function startDownloadPill(name) {
+  const id = ++downloadPills.seq
+  downloadPills.pills.set(id, {
+    id,
+    name: typeof name === 'string' && name.trim() !== '' ? name.trim() : '文件',
+    status: 'start',
+    percent: 0,
+    timer: null,
+  })
+  renderDownloadPill()
+  return id
+}
+
+/**
+ * 更新下载进度/文件名。
+ * @param {number} id 提示 id
+ * @param {Record<string, any>} patch 更新内容
+ * @returns {void}
+ */
+export function updateDownloadPill(id, patch = {}) {
+  const entry = downloadPills.pills.get(id)
+  if (entry === undefined) return
+  if (typeof patch.name === 'string' && patch.name.trim() !== '') entry.name = patch.name.trim()
+  if (patch.percent !== undefined && Number.isFinite(Number(patch.percent))) {
+    entry.percent = Math.max(0, Math.min(100, Number(patch.percent)))
+    if (entry.status !== 'done' && entry.status !== 'error') entry.status = 'progress'
+  }
+  if (patch.status === 'progress') entry.status = 'progress'
+  renderDownloadPill()
+}
+
+/**
+ * 结束一次下载提示（done/error/browser），自动消失。
+ * @param {number} id 提示 id
+ * @param {'done' | 'error' | 'browser'} [outcome] 结果
+ * @returns {void}
+ */
+export function finishDownloadPill(id, outcome = 'done') {
+  const entry = downloadPills.pills.get(id)
+  if (entry === undefined) return
+  entry.status = outcome === 'error' ? 'error' : outcome === 'browser' ? 'browser' : 'done'
+  renderDownloadPill()
+  entry.timer = setTimeout(() => {
+    downloadPills.pills.delete(id)
+    renderDownloadPill()
+  }, entry.status === 'error' ? 6000 : 5000)
+}
+
+/** @returns {void} 清空全部下载提示（路由切换时调用） */
+export function clearDownloadPills() {
+  for (const entry of downloadPills.pills.values()) {
+    if (entry.timer !== null) clearTimeout(entry.timer)
+  }
+  downloadPills.pills.clear()
+  renderDownloadPill()
+}

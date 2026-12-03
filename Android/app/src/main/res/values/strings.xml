@@ -80,14 +80,19 @@
     <!-- 通知 -->
     <string name="notif_channel_remote">通知</string>
     <string name="notif_channel_remote_desc">回合完成、审批请求与提问提醒</string>
+    <string name="notif_channel_reply">回复通知</string>
+    <string name="notif_channel_reply_desc">agent 回复完成提醒（默认提示音 + 震动）</string>
     <string name="notif_channel_connection">连接状态</string>
     <string name="notif_channel_connection_desc">保持与电脑连接的后台服务</string>
     <string name="notif_service_title">DSH 远程</string>
     <string name="notif_service_connecting">正在连接…</string>
     <string name="notif_service_connected">已连接 %1$s</string>
-    <string name="notif_turn_done">回合完成</string>
-    <string name="notif_turn_cancelled">回合已中断</string>
-    <string name="notif_turn_error">回合出错</string>
+    <string name="notif_turn_done">回复已完成</string>
+    <string name="notif_turn_cancelled">回复已停止</string>
+    <string name="notif_turn_error">回复中断/失败</string>
+    <string name="notif_reply_reason_done">回复已完成</string>
+    <string name="notif_reply_reason_error">回复中断/失败</string>
+    <string name="notif_reply_reason_cancelled">回复已停止</string>
     <string name="notif_approval_title">需要审批</string>
     <string name="notif_question_title">需要回答</string>
     <string name="notif_open">打开</string>
@@ -97,7 +102,8 @@
     <string name="notif_download_channel_desc">文件下载进度</string>
     <string name="notif_downloading">正在下载 %1$s</string>
     <string name="notif_download_progress">%1$s / %2$s</string>
-    <string name="notif_download_done">下载完成：%1$s</string>
+    <string name="notif_download_done">已下载：%1$s</string>
+    <string name="notif_download_done_text">点击打开文件</string>
     <string name="notif_download_failed">下载失败：%1$s</string>
     <string name="notif_pairing_lost_title">配对已失效</string>
     <string name="notif_pairing_lost_text">令牌已在电脑上变更，请重新扫码配对</string>

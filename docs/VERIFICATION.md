@@ -238,4 +238,61 @@
 - 真实会话的 `POST /commands` 只在 scratch 测试会话（`session-8249f90e…`，dsh-session-messenger E2E peer）上执行过 `/compact`，未触碰用户会话。
 - 插件分组当前只有 `computer-use`（FastFollow，无 `definitionId`，运行时注册）；将来其它插件注册命令会自动进入「插件」分组。
 
+---
+
+## 真机反馈修复轮（0.2.1 / App 1.2，2026-12-03 夜间，Xiaomi 25060RK16C / Android 16 / WebView 155）
+
+本轮用户从真机反馈：指令与技能弹层空白、上下文长条应表示总容量、下载无开始/完成提示、每轮回复完成要有声音+震动通知、运行中要有旋转图标、思考默认收起。手机通过无线 adb（192.168.2.17:5555）连接后完成真机验证。
+
+### 1. 「指令与技能」弹层空白（P0）
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 根因 | ✅ | `.tools-sheet-panel .sheet-body { max-height: min(56vh, 480px) }`；真机 WebView 把 `vh` 解析为 0，弹层 body 高度被裁成 0（桌面 Chrome 正常，故无头测试漏掉） |
+| 修复 | ✅ | 改用 `min(calc(var(--app-height, 100dvh) * 0.56), 480px)`；app.css 全文裸 `vh/dvh/svh/lvh` = 0（cdp-probe 常驻静态断言 + `--app-height:600px` 下 body 高 336px 断言） |
+| 真机验证 | ✅ | 重载后 CDP 实测 `#composer-sheet-body` 高度 **425px**、scrollHeight 1770，含 指令（压缩上下文/目标/计划/反馈）、插件（FastFollow·电脑操作）、技能；截图 `docs/preview/real-phone-composer-sheet.png` |
+
+### 2. 上下文长条改为「总容量」语义
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 语义 | ✅ | 轨道 = `contextWindow`；彩色总宽 = `percent`（`width_i = percent * breakdown_i / breakdownTotal`）；无 breakdown 时单段 = percent；保留 `上限 1M`、三段 legend、估算值 |
+| 真机验证 | ✅ | `重构dsh手机远程控制` headline 48%，track 362px，彩色段合计 174px = 48.0%（三段 0.26%/1.25%/46.49%，误差 <0.1px） |
+| mock 断言 | ✅ | 故意令 breakdown 总和(20k) ≠ usedTokens(24k) 暴露旧公式回归；段宽和 ≈ trackWidth*percent/100，误差 ≤1.5px（实际 0.018px） |
+
+### 3. 运行中旋转图标 + 思考默认收起
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 运行指示 | ✅ | 消息流末尾 `#running-indicator`：spinner + 「正在处理…」（turn started 立即出现、ended 消失；等待审批/回答显示对应文案）；旧 per-item「生成中」小字已移除 |
+| 思考折叠 | ✅ | reasoning 永不自动展开；真机实测 24 个 `details.reasoning`，`open` 数 = 0 |
+| 真机验证 | ✅ | CDP: `.running-indicator` text=正在处理…；`.msg-meta.is-streaming`=0；截图 `docs/preview/running-spinner.png`、`reasoning-collapsed.png` |
+
+### 4. 下载提示浮标
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 浮标 | ✅ | z-index 200（高于预览/弹层）：开始下载：name（spinner）→ 下载中：name 45%（进度条）→ 已下载：name（保存到「下载」目录，5s）→ 失败；浏览器降级提示；并发显示「N 个下载」；接入普通下载/预览下载/大图保存 |
+| 自动化 | ✅ | cdp-probe `--download-pill-test` 注入 fake native bridge 全状态断言通过；截图 `docs/preview/download-pill-*.png` |
+| 未验证 | ⏳ | 真机原生下载事件下的浮标外观（需点一个附件实际下载；cord 逻辑与原生事件此前已验证） |
+
+### 5. 回复完成通知（声音 + 震动）
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 行为 | ✅ | 移除「仅后台通知」门控：每次 turn 结束（含 App 在前台）推送；标题=会话名，正文=lastPreview，BigTextStyle 展开完整摘要；complete/error/cancelled 分别文案；点击打开对应会话 |
+| 渠道 | ✅ | 新渠道 `remote_reply`：IMPORTANCE_HIGH、默认通知音、震动 `[0,150,80,150]`、呼吸灯；manifest 增加 `VIBRATE`；连接通知仍静默 |
+| 真机验证 | ✅ | `dumpsys notification --noredact` 实测 `remote_reply` importance=4、mSound=system notification_sound、mVibrationEnabled=true、pattern=[0,150,80,150]；实际收到 posted 通知（title=会话名、text=预览、bigText=回复已完成、category=msg、AUTO_CANCEL） |
+| 下载完成通知 | ✅ | `downloadDone` 标题「已下载：<name>」+「点击打开文件」；ACTION_VIEW + MIME + URI 读权限 |
+
+### 6. APK 1.2
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 3 / versionName 1.2`（applicationId/minSdk 26/targetSdk 36 不变） |
+| 构建/测试 | `gradlew assembleDebug testDebugUnitTest` BUILD SUCCESSFUL；单测 35/35 |
+| 产物 | `dist/dsh-remote-1.2.0-debug.apk` 13,391,041 B，SHA256 `5F93D0D4D70BD21BFFA20FB32EFF3441A4D1BC2A51821D66A0E852B696E37206`（1.0/1.1 保留回滚） |
+| 真机安装 | ✅ `adb -s 192.168.2.17:5555 install -r` Success；启动无崩溃（paired=true、SSE connected、WebView 正常、watch 3 sessions）；VIBRATE/POST_NOTIFICATIONS 均 granted |
+
+### 7. 本轮未验证 / 已知
+- 真机原生下载事件下的下载浮标外观（自动化用 fake bridge 覆盖；真实下载链路此前已验证保存到「下载」目录 + 通知）。
+- 等待审批/等待回答时的新提示行、`prefers-reduced-motion` 停动画仅 mock/CSS 验证。
+- 真实 Host `GET /composer` 失败降级仍为 mock 500 模拟。
+- 验证期间对手机 App 执行过 force-stop/重新启动与 APK 覆盖安装；配对信息与登录状态保留。
+
+
 

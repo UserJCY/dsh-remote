@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Android 13+ 系统通知 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 回复完成通知的声音 + 震动提醒（Android 12L 及以下需要显式声明） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- 常驻 SSE 通知监听前台服务（specialUse，无 6 小时限制） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />

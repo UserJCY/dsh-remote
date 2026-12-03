@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "exports": {
@@ -12,7 +12,14 @@
   },
   "icon": "./icon.svg",
   "description": "LAN gateway for controlling DSH sessions from a phone: session list, live chat, approvals, questions, attachments and file transfer.",
-  "keywords": ["dsh", "dsh-plugin", "dsh-bundle", "mobile", "remote", "lan"],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "mobile",
+    "remote",
+    "lan"
+  ],
   "license": "MIT",
   "dsh": {
     "bundle": {

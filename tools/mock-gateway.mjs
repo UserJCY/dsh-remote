@@ -1144,7 +1144,7 @@ s1.context = {
   projectedTokens: 24000,
   contextWindow: 200000,
   percent: 12,
-  breakdown: { systemTokens: 2800, toolsTokens: 3200, messageTokens: 18000 },
+  breakdown: { systemTokens: 2500, toolsTokens: 2500, messageTokens: 15000 },
   model: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
 }
 const s2 = createSession({
@@ -1157,6 +1157,15 @@ const s2 = createSession({
   lastPreview: '正在等待你允许执行构建命令',
   lastRole: 'assistant',
 })
+// s_2 带上下文用量但没有 breakdown：长条应只有一个按 percent 的强调色段。
+s2.context = {
+  usedTokens: 90000,
+  pressureTokens: 88000,
+  projectedTokens: 90000,
+  contextWindow: 200000,
+  percent: 45,
+  model: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+}
 const s3 = createSession({
   id: 's_3',
   title: '移动端渲染与缓存',
@@ -1706,6 +1715,61 @@ function startDemoTurn(session) {
 }
 
 /**
+ * 启动一个不经过审批/问答、直接流式输出的回合（探针验证 running spinner 用）。
+ * @param {Session} session 会话
+ * @returns {void}
+ */
+function startStreamingTurn(session) {
+  stopDemo(session)
+  session.status = 'running'
+  session.turnStartedAt = Date.now()
+  session.updatedAt = Date.now()
+  session.revision += 1
+  scheduleSessionsBroadcast()
+  broadcastSessionEvent(session.id, 'turn', { sessionId: session.id, state: 'started', at: session.turnStartedAt })
+  broadcastSessionEvent(session.id, 'session', { rev: session.revision, session: sessionDetail(session) })
+  /** @type {DemoContext} */
+  const context = { cancelled: false, timers: new Set(), sleepers: new Set() }
+  session.demo = context
+  ;(async () => {
+    const reasoning = { type: 'reasoning', text: '', durationMs: 0 }
+    const item = appendItem(session, 'assistant', [reasoning], { status: 'streaming' })
+    for (const line of ['先确认接口状态；', '再跑一遍冒烟；', '最后把结果整理出来。']) {
+      if (context.cancelled) {
+        updateItem(session, item, { status: 'cancelled' })
+        return
+      }
+      reasoning.text += line
+      updateItem(session, item, { blocks: [{ type: 'reasoning', text: reasoning.text, durationMs: 0 }] })
+      await sleep(session, context, 240)
+    }
+    reasoning.durationMs = 2200
+    const textBlock = { type: 'text', text: '' }
+    updateItem(session, item, { blocks: [reasoning, textBlock] })
+    for (const line of ['收到，开始处理。', '第一步已完成。', '第二步跑完，结果正常。', '正在整理输出…']) {
+      if (context.cancelled) {
+        updateItem(session, item, { status: 'cancelled' })
+        return
+      }
+      textBlock.text += `${line}\n`
+      updateItem(session, item, { blocks: [reasoning, textBlock] })
+      await sleep(session, context, 260)
+    }
+    updateItem(session, item, {
+      status: 'complete',
+      blocks: [reasoning, textBlock],
+      meta: { model: 'deepseek-v4.1-flash', durationMs: 2600, tokensIn: 128, tokensOut: 64 },
+    })
+    endTurn(session, 'complete')
+    if (session.demo === context) session.demo = null
+  })().catch((error) => {
+    console.error('[mock-gateway] streaming turn failed:', error)
+    if (!context.cancelled) endTurn(session, 'error')
+    if (session.demo === context) session.demo = null
+  })
+}
+
+/**
  * 等待审批被回答或自动放行。
  * @param {Session} session 会话
  * @param {DemoContext} context 上下文
@@ -2138,6 +2202,22 @@ async function handleApi(req, res, url) {
   }
   if (!authorized(req, url)) {
     sendError(res, 401, 'unauthorized', 'invalid or missing pairing token')
+    return
+  }
+
+  if (route === '/mock/stream' && req.method === 'POST') {
+    const body = await readJson(req, 8 * 1024)
+    const session = sessionById(typeof body.sessionId === 'string' ? body.sessionId : 's_1')
+    if (session === undefined) {
+      sendError(res, 404, 'not_found', 'session not found')
+      return
+    }
+    if (session.readOnly === true) {
+      sendError(res, 409, 'subagent_read_only', 'subagent session is read-only')
+      return
+    }
+    startStreamingTurn(session)
+    sendJson(res, 202, { ok: true, accepted: true })
     return
   }
 
