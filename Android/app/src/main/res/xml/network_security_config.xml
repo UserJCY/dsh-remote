@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DSH 远程只连接局域网内的电脑网关（默认 http://<私网 IP>:8765）。
+  Android 网络安全配置无法按 IP 段放行，因此本 App 明确允许明文 HTTP：
+  令牌只在本机与局域网主机之间传输，且桌面端可随时轮换令牌。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

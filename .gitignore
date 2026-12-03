@@ -1,0 +1,34 @@
+# Android build outputs
+Android/.gradle/
+Android/build/
+Android/app/build/
+Android/.idea/
+Android/local.properties
+Android/captures/
+*.iml
+*.apk
+*.aab
+
+# Gradle / Kotlin caches
+.gradle/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Build artifacts / packaged APKs
+dist/
+
+# Temporary / local state
+tmp/
+*.log
+*.tmp
+*.bak
+
+# OS junk
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Editor
+.vscode/

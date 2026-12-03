@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅 debug 构建包含：用于在真机上通过 adb broadcast 验证局域网发现/多地址连接，不影响 release。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application>
+        <receiver
+            android:name=".debug.DebugBridgeReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver,UnprotectedReceiver,UnsafeProtectedBroadcastReceiver">
+            <intent-filter>
+                <action android:name="com.myprogram.dsh_remote.debug.DISCOVER" />
+                <action android:name="com.myprogram.dsh_remote.debug.PROBE" />
+                <action android:name="com.myprogram.dsh_remote.debug.PAIR" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

@@ -1,0 +1,129 @@
+# DSH 远程
+
+在同一个 Wi-Fi 下用手机连接电脑上的 DSH：实时查看所有工作区的会话、继续对话、处理审批与问答、收发图片和文件。**局域网直连，不经过任何云端服务，也不需要账号。**
+
+```
+手机 App ──HTTP/SSE（局域网 + 配对令牌）──► 电脑 DSH 内的 dsh-remote 插件
+```
+
+## 组成
+
+| 部分 | 作用 |
+|---|---|
+| `plugin/` | DSH 插件（bundle）。随 DSH 启动一个局域网网关（默认端口 8765），提供会话读写、实时事件流、附件与文件传输、扫码配对；并在 DSH 设置里提供「手机访问」面板 |
+| `Android/` | 手机 App。扫码配对、内嵌移动端界面、原生文件/拍照/下载能力、后台通知、断线重连 |
+| `plugin/mobile/` | 移动端界面（随插件提供，手机 WebView 加载） |
+| `docs/` | 协议、架构、Host API 笔记、开发手册 |
+
+## 能力
+
+- 所有工作区的会话列表，按工作区分组；运行中/等待处理状态一眼可见
+- 实时对话：流式输出、Markdown 表格、LaTeX 公式、代码高亮
+- 发送文本、相册多选照片、拍照、任意文件
+- DSH 生成的文件、聊天中提到的工作区文件可直接下载到手机
+- 会话运行中发送消息时可选「排队」或「打断」
+- 手机处理权限审批、回答 `ask_user` 问卷（取决于桌面端在线策略，见下）
+- 中断回合、重命名、置顶、归档、新建会话、切换模型
+- 断线自动重连，最近消息本地缓存可离线翻看
+- 回合结束 / 需要审批或回答时推送系统通知
+
+## 安装
+
+### 1. 插件（电脑端，已完成首次安装）
+
+插件已作为 bundle 装进 DSH 的 `desktop` profile（`link:D:/Programs/dsh-remote/plugin`）。验证方式：打开 DSH 设置 →「手机访问」，能看到局域网地址、二维码与已配对设备；或在本机访问 `http://127.0.0.1:8765/api/v1/health` 返回 `{"ok":true,...}`。
+
+重装/更新：
+
+```powershell
+# 在 DSH 里（或由维护者）执行：先移除再安装即可热加载，无需重启应用
+# plugin_manager remove_bundle  target=dsh-remote
+# plugin_manager install_bundle target=D:\Programs\dsh-remote\plugin
+```
+
+### 2. 手机 App
+
+现成安装包：`dist/dsh-remote-1.0.0-debug.apk`（SHA256 见 `dist/SHA256SUMS.txt`）。
+
+USB 连接：
+
+```powershell
+adb install -r dist\dsh-remote-1.0.0-debug.apk
+```
+
+无线调试（无需插线，手机与电脑同一 Wi-Fi）：
+
+```powershell
+adb connect <手机IP>:5555          # 或在手机「无线调试」里看端口；失联时可用 adb mdns services 重新发现
+adb -s <手机IP>:5555 install -r dist\dsh-remote-1.0.0-debug.apk
+```
+
+从源码构建：
+
+```powershell
+$env:JAVA_HOME = 'F:\Program Files\Android Studio\jbr'
+cd D:\Programs\dsh-remote\Android
+.\gradlew.bat assembleDebug --console=plain
+# 产物：Android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+（手机需开启「开发者选项 → USB 调试」，首次安装后授予相机/通知权限。）
+
+## 配对
+
+1. 电脑：DSH 设置 →「手机访问」，确认开关为开，记下显示的局域网地址（IP 可能随网络/路由器变化，以面板为准）。
+2. 手机：打开 App →「扫码配对」，扫面板上的二维码。配对一次长期有效（二维码里含多个候选地址）。
+3. 之后手机与电脑在同一 Wi-Fi 下打开 App 即自动连接。
+4. 换网络/换频段后连不上：打开 App 配对页 →「搜索局域网」→ 选电脑（UDP 自动发现），令牌保留，无需重新扫码。
+
+备用方式：电脑浏览器打开 `http://127.0.0.1:8765/pair`（本机）可查看地址与配对提示；手机也可手动输入地址 + 令牌（面板里「复制令牌」）。
+
+## 常见问题
+
+**手机连不上**
+- 确认手机与电脑在同一 Wi-Fi（不是访客网络/热点隔离）。
+- 确认 DSH 正在运行（网关随 DSH 启动，DSH 关闭即停止）。
+- 电脑防火墙需允许该程序监听 8765（本机当前 Private/Public 防火墙为关闭状态，通常无需设置）。
+- 电脑 IP 变了：面板会列出多个网卡地址，手机在连接页改成新地址；或重新扫码。
+- 重启过 DSH 但手机提示令牌失效：在面板点「重新生成令牌」后重新扫码（会让所有旧手机失效）。
+
+**审批为什么没有出现在手机上？**
+- 审批/问答与桌面端共用同一套应答通道；默认策略是「桌面端没有活跃客户端时由手机接管」。如果你在电脑旁，请直接在 DSH 里处理；如果你要离开电脑，在面板把「审批接管」设为「总是」。
+- 手机端在无法直接回答时会显示只读提示，按提示到电脑处理即可。
+
+**旧插件冲突吗？**
+- 原来的「远程控制」（Agents Anywhere）保留共存、互不影响；确认新方案稳定后可在 DSH 插件页把它关掉。
+
+## 安全说明
+
+- 数据只在局域网内传输，HTTP 明文（家庭内网）；如不可接受可在路由器上做隔离。
+- 网关默认要求 256-bit 配对令牌（`Authorization: Bearer`），令牌保存在 `C:\Users\Jerry\.dsh\dsh-remote\state.json`；面板可随时重新生成。
+- 「手机访问」面板数据路由只监听本机 loopback，不对外网开放。
+- 手机端不上传任何数据到第三方；App 只保存配对信息。
+
+## 开发
+
+| 文档 | 内容 |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 整体架构、组件职责、里程碑、风险 |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | 线协议（Host/手机端唯一契约） |
+| [docs/ANDROID-BRIDGE.md](docs/ANDROID-BRIDGE.md) | Web UI ⇄ Android 原生桥 |
+| [docs/API_NOTES.md](docs/API_NOTES.md) | 运行版 DSH Host API 契约笔记 |
+| [docs/DEV-NOTES.md](docs/DEV-NOTES.md) | 开发环境、热重载、asar 抽取、常用命令 |
+
+常用命令：
+
+```powershell
+node tools/asar-extract.mjs list "dsh-hmr/"          # 查运行版 DSH 包
+node tools/mock-gateway.mjs                          # 协议 mock 网关（8788，前端开发用）
+node tools/host-selftest.mjs                         # 网关自检（host-gateway 维护）
+```
+
+## 目录
+
+```
+plugin/           DSH 插件（Host 网关 + 桌面设置面板 + 移动端 Web 界面）
+Android/          Android App 工程
+tools/            asar 抽取、协议 mock、自检脚本
+docs/             架构/协议/桥/API/开发文档
+```

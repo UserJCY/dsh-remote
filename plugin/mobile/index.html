@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+  <meta name="format-detection" content="telephone=no,email=no,address=no">
+  <meta name="color-scheme" content="dark light">
+  <!-- 真机 WebView(Chrome 155) 的 vh/dvh/百分比高度都会解析成 0，但 innerHeight 正确。
+       在样式表解析前就把 --app-height 写死为 px，保证首帧布局正确。 -->
+  <script>
+    (function () {
+      function applyAppHeight() {
+        var height = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0
+        height = Math.round(height)
+        if (height <= 0) return
+        var px = height + 'px'
+        document.documentElement.style.setProperty('--app-height', px)
+        document.documentElement.style.height = px
+        if (document.body) document.body.style.height = px
+      }
+      applyAppHeight()
+      if (window.requestAnimationFrame) window.requestAnimationFrame(applyAppHeight)
+      window.addEventListener('resize', applyAppHeight)
+      window.addEventListener('orientationchange', applyAppHeight)
+      window.addEventListener('load', applyAppHeight)
+      document.addEventListener('DOMContentLoaded', applyAppHeight)
+      if (window.visualViewport && window.visualViewport.addEventListener) {
+        window.visualViewport.addEventListener('resize', applyAppHeight)
+        window.visualViewport.addEventListener('scroll', applyAppHeight)
+      }
+      window.__dshApplyAppHeight = applyAppHeight
+    })()
+  </script>
+  <title>DSH 远程</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/m/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/m/vendor/highlight/github.min.css" media="(prefers-color-scheme: light)">
+  <link rel="stylesheet" href="/m/vendor/highlight/github-dark.min.css" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="/m/app.css">
+</head>
+<body>
+  <div id="app">
+    <div class="boot">
+      <span class="boot-title">DSH 远程</span>
+      <span class="boot-text" id="boot-text">正在连接电脑…</span>
+    </div>
+  </div>
+  <div id="overlay-root"></div>
+  <div id="toast-root"></div>
+  <noscript><div class="boot"><span class="boot-title">DSH 远程</span><span class="boot-text">需要开启 JavaScript。</span></div></noscript>
+  <script src="/m/vendor/markdown-it/markdown-it.min.js"></script>
+  <script src="/m/vendor/highlight/highlight.min.js"></script>
+  <script src="/m/vendor/katex/katex.min.js"></script>
+  <script type="module" src="/m/app.js"></script>
+</body>
+</html>

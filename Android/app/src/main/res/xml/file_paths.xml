@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 拍照临时文件（app cache） -->
+    <cache-path
+        name="camera"
+        path="camera/" />
+    <!-- App 私有目录里保存的临时下载 -->
+    <files-path
+        name="downloads"
+        path="downloads/" />
+    <!-- 应用内文件预览的临时缓存（cacheDir/preview，供 FileProvider 打开） -->
+    <cache-path
+        name="preview"
+        path="preview/" />
+    <external-files-path
+        name="external"
+        path="." />
+    <!-- Android 8/9 写入公共下载目录后通过 FileProvider 打开 -->
+    <external-path
+        name="public_downloads"
+        path="Download/" />
+</paths>

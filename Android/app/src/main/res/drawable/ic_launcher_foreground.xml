@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 「DSH 远程」图标：手机屏幕里的终端提示符 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M41,29 h26 a5,5 0 0 1 5,5 v40 a5,5 0 0 1 -5,5 h-26 a5,5 0 0 1 -5,-5 v-40 a5,5 0 0 1 5,-5 z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50,35.5 h8"
+        android:strokeWidth="2.4"
+        android:strokeColor="#99FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47,52 l6.5,6.5 l-6.5,6.5"
+        android:strokeWidth="3.4"
+        android:strokeColor="#FF3DDC84"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M57,65 h7"
+        android:strokeWidth="3.4"
+        android:strokeColor="#FF3DDC84"
+        android:strokeLineCap="round" />
+</vector>

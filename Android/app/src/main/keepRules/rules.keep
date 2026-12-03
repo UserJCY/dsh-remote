@@ -1,0 +1,5 @@
+# WebView JS 桥方法必须保留（release 构建时）
+-keepclassmembers class com.myprogram.dsh_remote.bridge.DshRemoteBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.myprogram.dsh_remote.bridge.DshRemoteBridge { *; }

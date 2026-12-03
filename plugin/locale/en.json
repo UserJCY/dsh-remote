@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Remote",
+    "description": "Serves a LAN gateway so the DSH Remote phone app can browse and chat with every session, answer approvals and questions, and transfer files."
+  }
+}

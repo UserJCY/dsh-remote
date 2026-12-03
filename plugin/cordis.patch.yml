@@ -1,0 +1,15 @@
+# dsh-remote bundle layer: one Host row that starts the LAN gateway together
+# with DSH, plus the Client half declared through package.json `dsh.client`
+# (the "手机访问" settings panel).
+#
+# The row ships without `config`; every field falls back to the defaults in
+# lib/config.js. Personalise it with an override row in the profile's own
+# cordis.patch.yml, e.g.:
+#
+#   - id: dsh-remote
+#     config:
+#       port: 9000
+#       enabled: true
+- insert:
+    - id: dsh-remote
+      name: dsh-remote

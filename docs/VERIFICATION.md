@@ -1,0 +1,203 @@
+# 验收清单（VERIFICATION）
+
+> 逐项执行并记录「命令 / 预期 / 实际 / 证据」。测试机与桌面 IP 以当次为准。
+> 环境基线见 `DEV-NOTES.md`。当前状态：进行中（M2 起）。
+
+## 0. 环境
+
+- [ ] DSH 正在运行，`http://127.0.0.1:8765/api/v1/health` 返回 `{"ok":true,...}`
+- [ ] `plugin_manager` 列表中存在 `dsh-remote` bundle 且 plugin row 为 active
+- [ ] 手机与电脑同一 Wi-Fi，手机能访问 `http://<PC-IP>:8765/api/v1/health`
+- [ ] 旧「远程控制」(Agents Anywhere) 仍可正常使用（共存不冲突）
+
+## 1. 插件与网关（M1/M2）
+
+- [ ] DSH 启动后网关自动监听 8765（重启 DSH 一次后验证；**注意：本 agent 会话在 DSH 内，重启会中断，需用户在合适时机配合**）
+- [ ] 无令牌访问 `/api/v1/server` 返回 401；错误令牌同样 401
+- [ ] `/api/v1/server` 的 features/limits/defaults 与真实能力一致
+- [ ] 会话列表：工作区分组、排序（置顶/更新时间）、归档过滤、子代理隐藏、running 状态正确
+- [ ] 会话详情：标题/cwd/模型/queue/pending/deliverables 字段正确
+- [ ] 历史消息分页：`limit`/`before` 正确、`hasMore`/`oldestSeq` 正确、渲染块含 text/reasoning/image/file/tool/notice
+- [ ] SSE：连接收到 hello；打开会话后收到 session+transcript；桌面发消息后手机收到 item/turn 事件且顺序正确
+- [ ] 流式：assistant 输出时 item 增量更新、结束后 status=complete 且内容一致（无重复/丢失）
+- [ ] 发送：文本、图片、文件三种；`clientRequestId` 重发不重复；运行中 queue/interrupt 行为正确
+- [ ] 中断：cancel 后会话回到 idle，桌面界面同步停止
+- [ ] 会话操作：改名/置顶/归档（运行中归档按策略）、切模型、新建会话均生效且桌面侧同步
+- [ ] 文件上传：图片返回尺寸、文件返回 name/size；超限 413
+- [ ] 附件读取：`GET /attachments/:id` 返回字节且 MIME 正确
+- [ ] 工作区文件下载：`files/resolve` + `files` 正常；越界路径（`..`、UNC、workspace 外绝对路径）被拒绝
+- [ ] 交付物：会话 deliverables 与桌面 `present` 结果一致，下载成功
+- [ ] 模型目录：providers/models 与桌面一致，切换后下一回合生效
+- [ ] 审批：按 approvalMode 设置，手机收到请求并可回答；桌面不出现重复/幽灵卡；桌面回答时手机卡片消失
+- [ ] ask_user：手机能收到并回答；超时后消失；桌面侧行为一致
+- [ ] 能力降级：故意置 features.*=false 时手机端隐藏对应入口（可代码审查 + 手工构造响应）
+
+## 2. 移动端 Web UI（M3）
+
+- [ ] 手机浏览器打开 `http://<PC-IP>:8765/m/?token=<token>`：种 cookie 后跳转干净 URL，正常进入
+- [ ] 首屏：缓存优先、列表渲染 <1s（局域网）
+- [ ] 列表：分组、状态点、摘要、未读点、下拉刷新、搜索/归档入口
+- [ ] 对话：Markdown 标题/列表/表格/引用/链接、行内与块公式、代码高亮与复制
+- [ ] 图片：消息内缩略图、点开大图、保存
+- [ ] 文件/交付物：下载卡片可点，浏览器与 App 均能保存
+- [ ] 工具调用/思考默认折叠，展开可看输入输出摘要
+- [ ] 发送：多行输入、发送成功、运行中弹「排队 / 打断」
+- [ ] 审批卡/问答卡：按钮可用、提交后状态更新；只读降级文案正确
+- [ ] 会话操作菜单：重命名/置顶/归档/切模型/新建会话
+- [ ] 断线：关 Wi-Fi 显示离线；恢复后自动重连并 resync（消息不重复、不丢）
+- [ ] 离线：断网时仍可翻看缓存
+- [ ] 深浅色跟随系统；安全区/键盘遮挡正常；无横向滚动
+- [ ] 文案无 AI 味、按钮为动作词
+
+## 3. Android App（M4）
+
+- [ ] `assembleDebug` 成功，APK 生成；`adb install -r` 安装成功
+- [ ] 首启：连接页正常；扫码配对成功并进入主界面
+- [ ] WebView：加载 `<base>/m/?token=` 一次，之后正常；返回键走历史；深色模式正常
+- [ ] 相册多选照片上传成功并在会话中显示
+- [ ] 拍照上传成功
+- [ ] 任意文件（PDF/zip/apk）上传成功
+- [ ] 下载：DSH 交付 APK/文档保存到系统下载目录，通知栏可点开
+- [ ] 通知：App 退到后台，桌面发起回合 → 手机收到「回合完成」；审批/问答通知出现并可点击跳会话
+- [ ] 通知权限拒绝时：App 内提示，不崩溃
+- [ ] 断开 Wi-Fi/切换网络后自动重连；电脑重启 DSH 后 App 自动恢复（无需重扫）
+- [ ] 令牌重新生成后：App 显示配对失效并可重新扫码
+- [ ] 杀进程/重启手机后：保留配对并可连接
+- [ ] 电量/流量：前台服务无异常耗电告警（观察 30 分钟）
+
+## 4. 桌面面板（M5）
+
+- [ ] DSH 设置中出现「手机访问」页；深浅色/主题令牌正确
+- [ ] 显示局域网地址（多网卡）可复制、二维码可被手机扫描
+- [ ] 已配对设备列表与移除生效
+- [ ] 重新生成令牌：二次确认 → 旧手机失效、新二维码可用
+- [ ] 开关：关闭后网关停止（面板显示未启动状态），再开启恢复
+- [ ] 面板数据在 file:// 与 http:// origin 下都能取到（双路探测生效）
+
+## 5. 安全与收尾
+
+- [ ] 局域网其他设备无令牌访问被拒（可用手机开热点让另一台设备测试）
+- [ ] 日志中不出现完整 token/密码（抽查 `desktop-next.log` 与手机日志）
+- [ ] 旧插件仍可用，未破坏原「远程控制」
+- [ ] README/README 中的命令与路径全部复核
+- [ ] 卸载/回滚：禁用 `dsh-remote` bundle 后 DSH 正常、手机不再连接
+
+## 记录
+
+| 日期 | 项 | 结果 | 证据/备注 |
+|---|---|---|---|
+| | | | |
+
+## 当前验证结果（自动 + 手动，持续更新）
+
+| 日期 | 项 | 结果 | 证据 |
+|---|---|---|---|
+| 11-28 | 插件 bundle 安装/激活 | ✅ | plugin_manager install applied；health 即活 |
+| 11-28 | 网关监听 0.0.0.0:8765 + 局域网 IP 可达 | ✅ | 127.0.0.1 与 192.168.0.133 均 200 |
+| 11-28 | 令牌鉴权（无令牌 401 / 错令牌 401） | ✅ | selftest |
+| 11-28 | 会话列表/分组/预览/blank/cwd | ✅ | 13 组、33 会话、预览纯文本；真实截图 docs/preview/real-list2.png |
+| 11-28 | 转录渲染（含系统提示词过滤） | ✅ | 长会话首条 role=user；泄漏扫描 0；截图 real-chat2.png |
+| 11-28 | 分页 / SSE hello+watch / 流式 item / turn | ✅ | selftest + e2e-probe（真实 prompt "OK" 全链路） |
+| 11-28 | 发送 prompt（真实模型回合） | ✅ | e2e-probe 创建会话 → 回复 → 归档 |
+| 11-28 | 上传/附件/图片+文件消息/history 回读 | ✅ | host-gateway 附件 E2E（130B PNG + 16B txt，字节一致） |
+| 11-28 | 交付物 present + 下载 | ✅ | host-gateway E2E：detail deliverables → downloadUrl 200 |
+| 11-28 | 坏图 400 拒绝 / 路径越界 404 | ✅ | selftest |
+| 11-28 | rename/model 详情刷新 | ✅ | offline 17/17 authoritative 断言 |
+| 11-28 | 移动端渲染（表格/公式/代码/工具卡/图片/吸底/加载更早） | ✅ | mock 截图 docs/preview/mock-render.png、mock2-chat.png |
+| 11-28 | 桌面面板数据端点（GET/CORS/OPTIONS/守卫/revealToken/QR 解码） | ✅ | desktop-panel 实测 + 独立解码器 |
+| 11-28 | 网关插件热重载（不重启 DSH） | ✅ | 多次 remove+install 验证 |
+| 待 | 桌面面板页面肉眼验证（设置→手机访问） | ⏳ | 等用户刷新 GUI |
+| 待 | Android 真机安装与 扫码/上传/下载/通知 | ⏳ | 等用户 USB 连接 |
+| 待 | 审批/问答端到端（含 hasLiveClient/幽灵卡） | ⏳ | 需用户配合把某会话权限预设切成「询问」 |
+| 待 | DSH 重启后网关自动恢复 | ⏳ | 需在用户方便时重启 DSH 验证 |
+| 待 | 断网/换网/IP 变化恢复 | ⏳ | 真机+真实网关 |
+
+## 模拟器验收结果（Android 13 / SDK33 x86_64，Android Studio emulator 无头运行）
+
+> 目的：真机到位前尽量验证 App 运行时行为。网关通过 `adb reverse tcp:8765 tcp:8765` 映射到真实网关；mock 网关（8788）用于审批/问答/通知演示。
+> 说明：无头模拟器 + WebView 的 GPU 合成导致 `adb screencap` / CDP 截图捕获不到 WebView 画面（原生页面/弹窗可截），因此视觉验收仍需真机；以下为功能/DOM/通知/文件级别的实测。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| APK 安装（终版 2EC7→8C0A 迭代） | ✅ | `adb install -r` Success |
+| 配对页渲染/手动地址+令牌/最近电脑空态 | ✅ | 截图（原生 UI 可截） |
+| 手动配对真实网关 → 进入 WebView | ✅ | logcat `startup paired=true`、page finish |
+| WebView 加载真实 `/m/` 并渲染真实会话 | ✅ | CDP：DOM 有 29+ 会话、「已连接 · Lenovo」，无 JS 异常 |
+| `window.DshRemote` 11 个方法 + getEnvironment/getPairing | ✅ | CDP 注入检查，deviceId/baseUrl/paired 正确 |
+| 通知权限弹窗（Android 13）→ 授予 | ✅ | 原生弹窗截图 |
+| 前台服务 + 常驻通知 + SSE 连接 | ✅ | `foreground started type=1`、`sse connected`、`watch N sessions` |
+| 后台「回合完成」系统通知 | ✅ | 真实网关触发 turn → dumpsys 通知 `tag=session-...` |
+| 「需要审批」「需要回答」系统通知 | ✅ | mock 演示：T+1.5s / T+12s 出现可点击通知，resolved 后自动消失 |
+| 通知点击深链（热启动/冷启动） | ✅ | WebView 跳到 `#/session/<id>` 并渲染该会话 |
+| 原生下载（附件→系统下载目录） | ✅ | 70B PNG → `/sdcard/Download/emu-download-test.png`，progress/done 回调、MediaStore uri |
+| 原生上传（相册选图→网关） | ✅ | 120x80 PNG → attachment 对象（尺寸/大小正确），回调 picked→upload→done |
+| Web UI 发消息 + 流式渲染 | ✅ | CDP 模拟输入点击发送 → 助手回复 MOBILE-OK 渲染、tokens 显示 |
+| 断线提示 | ✅ | 断网后 Web UI 显示「实时连接断开·正在重连」+ 重连按钮 |
+| 网关重启后自动恢复 | ✅ | 插件 remove+install（网关停/起）→ WebView 自动回到「已连接」、Android 前台服务 `sse connected` 自动重连成功 |
+| 相机扫码页 / 拍照 / SAF 任意文件 / 锁屏通知 | ⏳ | 模拟器上未逐项走（相机/权限选择器需真机），真机验收 |
+| WebView 画面视觉（深浅色/字体/图片） | ⏳ | 无头模拟器截图限制，真机验收 |
+
+清理：测试会话已归档；上传的测试附件由网关 TTL 清理；模拟器登记的设备已从面板移除。
+
+## 真机验收结果（Xiaomi 25060RK16C / Android 16 / WebView 155.0.8059.43，无线 adb）
+
+> 无线调试：`adb connect 192.168.0.122:5555`（手机 IP 会随 2.4G/5G 切频段变化：.105 → .122；无线调试端口也会轮换，可用 `adb mdns services` 重新发现）。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| APK 安装（终版 EB43B6…，v1.1 连接优化版） | ✅ | 无线 adb `install -r` Success；logcat `startup paired=true base=http://192.168.0.133:8765` |
+| 配对（手动/令牌持久化）→ 进入 WebView | ✅ | logcat `startup paired=true ... notifications=true` |
+| **黑屏问题（真机独有）定位** | ✅ | 真机 WebView 中 `height:100%`、`100vh`、`100dvh` 全部解析为 `0px`（`innerHeight=759` 正确）→ html/body 0 高 + overflow hidden 把内容全部裁剪，只剩背景色，表现为黑屏/“卡死”；桌面 Chrome 不复现 |
+| **黑屏修复** | ✅ | `mobile/index.html` head 内联脚本用 `visualViewport.height || innerHeight` 写 `--app-height` 并显式设置 html/body 内联 px 高度；`app.css` 改用 `height: var(--app-height)`、清除所有 vh/dvh 长度；`app.js` 首帧前应用 + resize/visualViewport 监听 |
+| 修复后冷启动/列表/会话/输入法 | ✅ | 冷启动直接进列表；列表分组/状态/未读正常；会话页 28+ 条消息/工具卡/composer 正常；键盘弹出 composer 保持上方 |
+| **滑动吸底修复（真机流式实测）** | ✅ | 长会话流式期间上滑：`scrollHeight` 9553→11948 增长，`scrollTop` 保持 7710.77 不跳底、`stickToBottom=false`、「回到底部」可见；点按钮回底并恢复吸底 |
+| **同一轮工具调用聚合折叠（真机）** | ✅ | 真机会话 DOM 60 个 `.tool-run` 组，默认收起；标题如「执行了命令，共 1 个工具」「执行了命令、搜索了文件，共 30 个工具」；点开显示原工具卡（30 个 item）；流式期间标题实时更新 |
+| 设备注册到面板 | ✅ | 面板 API devices≥1（Xiaomi 25060RK16C / android），activeConnections≥2 |
+| 前台服务/通知/SSE | ✅ | FGS specialUse、渠道 connection/remote、`sse connected`、`watch N sessions` |
+| **局域网多地址/UDP 发现/重试（客户端）** | ✅ | UDP 8766 真机广播 `targets=255.255.255.255,192.168.0.255` → 1.6s `found=1 Lenovo`；坏候选 2 次尝试后自动切好地址；网关 UDP 探测回复正常 |
+| **对话内文件链接「点击跳回主界面」修复** | ✅ | 根因：markdown 链接带 `target=_blank`（WebView 多窗口未开时同 WebView 导航）+ 相对文件链接被渲染成同源 `/m/<path>`，点开触发整页导航 → 网关 SPA fallback → hash 丢失回列表。修复：web 侧锚点点击接管（同源/相对/盘符/file:// 路径 → `POST /api/v1/files/resolve` → `bridge.download`，失败中文 toast，不导航；外链交系统浏览器；去除 `target=_blank`；收紧 autolink）；Android 侧新增 `WebNavPolicy` 兜底（只放行 `/m`、`/m/`、`/m/index.html`；资源路径阻止导航并转原生下载；外链 ACTION_VIEW） |
+| 真机点击文件链接验证 | ✅ | 手机注入真实相对链接点击：`defaultPrevented=true`、`location.hash` 不变（仍在会话页）、logcat `download start → download 200 total=14672 → download done uri=content://media/external/downloads/...`；测试下载文件已删除 |
+| 桌面无头回归（`--anchor-test`） | ✅ | 无 `a[target=_blank]`；文件锚点点击后 href/hash/navigation 计数/路由不变且恰好 1 次下载；不存在文件弹中文 toast；外链 `window.open` 且本页不动 |
+| **应用内文件预览（用户新需求）** | ✅ | 点文件链接/附件文件卡 → 全屏预览覆盖层（不自动下载、不动路由/滚动位置）；顶栏返回+文件名+右上角下载图标，只有点它才 `bridge.download`。类型：Markdown 渲染、文本/代码高亮（>512KB/>5000 行截断提示、>2MB 信息卡）、图片、PDF（原生 `renderPdf` 前 N 页，无桥降级信息卡）、Office/二进制信息卡 +「用其他应用打开」（`openFile`）+ 下载 |
+| 预览回归（桌面无头，真实网关） | ✅ | `--anchor-test`：文件链接→`[data-preview]` 打开（markdown:1）、`downloads=0`、href/hash/navCount/route 不变；点下载图标→恰好 1 次下载；外链仍系统浏览器；返回后预览关闭、路由/滚动位置保留 |
+| PDF/打开方式原生桥（真机） | ✅ | `renderPdf` 真机返回 dataURL（1600×2070，count=1，异常路径 invalid_request/render_failed）；`openFile` FileProvider chooser 正常、缓存清理正常（android-shell 验证） |
+| 扫码配对 / 拍照上传 / 下载 / 锁屏通知 | ⏳ | 下一步真机逐项验证（App 已配对可用，可扫码重新配对） |
+
+## 子代理会话展示（设计agent）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 现象 | ✅ 已修 | 桌面侧边栏 Thomemoria 下可见「设计agent」，手机列表没有 |
+| 根因 | ✅ | 磁盘 header 里 `session-c8b1e7b0…` **没有 `origin` 字段**（只有 `parentSession`），Host 语义上是**普通会话**（桌面平铺、可对话）；旧网关把「有 parentSession」误判为子代理，过滤/折叠成只读 |
+| Host 修复（origin-only） | ✅ | 分类唯一依据 `origin==='subagent'`：真子代理 → 只读/折叠/subagent address；仅带 `parentSession` 的 seeded child → 普通会话（可写、普通 address、archived 用 Host 真值）；`parentSessionId` 保留为信息字段；写守卫同步 |
+| 移动端修复 | ✅ | `isSubagentSession()` 只看 `subagent===true || origin==='subagent'`；只有 `parentSessionId` 的会话按普通会话平铺、可输入；真子代理仍折叠+只读 |
+| 重启后线上验证（API） | ✅ | 网关新 startedAt；`设计agent`：`subagent=false/isSubagent=false/origin="session"/readOnly=false/archived=false`（title=设计agent）；详情 200、messages 200（4+ items）；默认列表 Thomemoria 恰好 **7** 条（与桌面侧边栏一致）；`提炼…(1)` 在 `archived=1` 中 `archived=true`、默认列表不含；真 subagent 计数 **276** |
+| 重启后线上验证（移动 Web UI，桌面无头） | ✅ | Thomemoria 7 条全部平铺（`inSub=false`），「设计agent」在列；点击进入：路由 `#/session/session-c8b1e7b0…`、标题「设计agent」、副标题无「子代理」、**composer 存在**、无只读 footer、渲染 10 条历史；页面无 `details.sub-group`（真子代理均位于纯子代理 dir 组，默认隐藏） |
+| APK | ✅ | 无改动/无需重装（host 插件 + mobile web 热更新；重启 DSH 后自动加载最新代码） |
+
+> 注：本轮因 DSH 内部 HMR 事务卡死（`HMR transactions cannot be nested`，plugin_manager remove/install 被全局拒绝）需要用户完整重启 DSH 才能加载新 host 代码；重启后插件自动加载 `link:D:\Programs\dsh-remote\plugin` 最新代码，HMR 恢复正常。
+
+
+
+
+清理：测试注入仅存在于 WebView 页面内存；滚动测试会话（scroll-e2e-test）已 cancel+归档；未修改用户会话数据。
+
+## 网关最终自检数字（最新 build）
+
+| 项 | 结果 |
+|---|---|
+| `node tools/host-selftest.mjs --offline` | **21/21** 全绿 |
+| `node tools/host-selftest.mjs`（集成非写） | **19/19** 全绿 |
+| `node tools/host-selftest.mjs --write`（host-gateway 侧） | **25/25** 全绿 |
+| SSE 顺序（`tools/sse-trace.mjs`） | `turn started → append:user(rev2) → append:assistant streaming(rev3) → update(rev4) → turn ended`，revision 单调 |
+| 设备注册防污染 | 浏览器/无头预览不再登记；仅真机 deviceId 可入表；上限 20 / 30 天 TTL |
+| 上传暂存老化 | 7 天 TTL + 上限 500，prune 同步删字节文件 |
+
+## 模拟器/自动化测试方法（可复现）
+
+- 模拟器：`emulator -avd dshremote -no-window -no-boot-anim -gpu host`（AVD 由 `cmdline-tools/legacy` 的 avdmanager 创建，Android 13 SDK33 x86_64）。
+- 网关映射：`adb reverse tcp:8765 tcp:8765`（`10.0.2.2` 在该无头模拟器上不通，用 reverse）。
+- WebView 调试：`adb forward tcp:9223 localabstract:webview_devtools_remote_<pid>`，配合 `tools/cdp-attach.mjs` 检查 DOM/执行 JS/截图。
+- Web UI 页面验证：`tools/cdp-probe.mjs`（桌面 Chrome 390px 无头截图）。
+- 顶部注意：无头模拟器对 WebView 截图是空白（GPU 合成限制），但 DOM/事件/通知/文件均可验证；视觉验收留给真机。
+

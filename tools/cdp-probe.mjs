@@ -1,0 +1,868 @@
+/**
+ * Headless Chrome probe: open a URL, wait, then report console errors, the
+ * rendered text, and a screenshot. Dependency-free (Node >= 22: global
+ * WebSocket/fetch), so the team can verify the mobile UI without a device.
+ *
+ * Usage:
+ *   node tools/cdp-probe.mjs <url> [--out=docs/preview/shot.png] [--wait=3000]
+ *                            [--width=390] [--height=880] [--scale=2]
+ *                            [--eval="document.querySelectorAll('.session').length"]
+ *                            [--click="<css selector>"] [--full-page] [--touch-scroll] [--anchor-test] [--preview-test] [--subagent-test]
+ */
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const CHROME_CANDIDATES = [
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+]
+
+/**
+ * Parse CLI arguments.
+ * @param {string[]} argv process arguments after node/script.
+ * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean }} options.
+ */
+function parseArgs(argv) {
+  const options = {
+    url: argv[0] ?? 'http://127.0.0.1:8788/m/?token=mock-token',
+    out: 'docs/preview/probe.png',
+    wait: 3000,
+    width: 390,
+    height: 880,
+    scale: 2,
+    evalExpr: undefined,
+    click: undefined,
+    fullPage: false,
+    touchScroll: false,
+    anchorTest: false,
+    previewTest: false,
+    subagentTest: false,
+  }
+  for (const arg of argv.slice(1)) {
+    const [key, ...rest] = arg.split('=')
+    const value = rest.join('=')
+    if (key === '--out') options.out = value
+    else if (key === '--wait') options.wait = Number(value) || options.wait
+    else if (key === '--width') options.width = Number(value) || options.width
+    else if (key === '--height') options.height = Number(value) || options.height
+    else if (key === '--scale') options.scale = Number(value) || options.scale
+    else if (key === '--eval') options.evalExpr = value
+    else if (key === '--click') options.click = value
+    else if (key === '--full-page') options.fullPage = true
+    else if (key === '--touch-scroll') options.touchScroll = true
+    else if (key === '--anchor-test') options.anchorTest = true
+    else if (key === '--preview-test') options.previewTest = true
+    else if (key === '--subagent-test') options.subagentTest = true
+  }
+  return options
+}
+
+/**
+ * Wait for a condition with timeout.
+ * @param {() => boolean} predicate tested synchronously.
+ * @param {number} timeoutMs maximum wait.
+ * @returns {Promise<void>} resolves when true.
+ */
+function waitFor(predicate, timeoutMs) {
+  const started = Date.now()
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (predicate() || Date.now() - started > timeoutMs) {
+        clearInterval(timer)
+        resolve()
+      }
+    }, 100)
+  })
+}
+
+/**
+ * A minimal CDP client over a browser page WebSocket.
+ */
+class CdpClient {
+  /**
+   * @param {WebSocket} socket connected WebSocket.
+   */
+  constructor(socket) {
+    this.socket = socket
+    this.nextId = 1
+    /** @type {Map<number, { resolve: (v: any) => void, reject: (e: any) => void }>} */
+    this.pending = new Map()
+    /** @type {Array<{ method: string, params: any }>} */
+    this.events = []
+    socket.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data)
+      if (message.id !== undefined) {
+        const entry = this.pending.get(message.id)
+        if (entry !== undefined) {
+          this.pending.delete(message.id)
+          if (message.error !== undefined) entry.reject(new Error(message.error.message))
+          else entry.resolve(message.result)
+        }
+        return
+      }
+      this.events.push(message)
+    })
+  }
+
+  /**
+   * Send one CDP command.
+   * @param {string} method CDP method.
+   * @param {Record<string, unknown>} [params] parameters.
+   * @returns {Promise<any>} command result.
+   */
+  send(method, params = {}) {
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.socket.send(JSON.stringify({ id, method, params }))
+      setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error(`CDP timeout: ${method}`))
+      }, 30000)
+    })
+  }
+
+  /** Close the socket. @returns {void} */
+  close() {
+    try {
+      this.socket.close()
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+const options = parseArgs(process.argv.slice(2))
+const chromePath = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate))
+if (chromePath === undefined) {
+  console.error('No Chrome/Edge found')
+  process.exit(2)
+}
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cdp-'))
+const chrome = spawn(chromePath, [
+  '--headless=new',
+  '--disable-gpu',
+  '--hide-scrollbars',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--remote-debugging-port=0',
+  `--user-data-dir=${profileDir}`,
+  '--allow-file-access-from-files',
+  'about:blank',
+], { stdio: ['ignore', 'pipe', 'pipe'] })
+
+let wsEndpoint = ''
+chrome.stderr.on('data', (chunk) => {
+  const text = chunk.toString()
+  const match = text.match(/DevTools listening on (ws:\/\/[^\s]+)/)
+  if (match !== null && wsEndpoint === '') wsEndpoint = match[1]
+})
+
+const exitHandler = () => {
+  try {
+    chrome.kill()
+  } catch {
+    // Already gone.
+  }
+  try {
+    fs.rmSync(profileDir, { recursive: true, force: true })
+  } catch {
+    // Windows may hold files briefly.
+  }
+}
+process.on('exit', exitHandler)
+
+try {
+  await waitFor(() => wsEndpoint !== '', 15000)
+  if (wsEndpoint === '') throw new Error('Chrome did not expose DevTools endpoint')
+  const port = Number(new URL(wsEndpoint).port)
+
+  const createResponse = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(options.url)}`, { method: 'PUT' })
+  const target = await createResponse.json()
+  const socket = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve)
+    socket.addEventListener('error', reject)
+  })
+  const cdp = new CdpClient(socket)
+  const errors = []
+  cdp.events = []
+  await cdp.send('Runtime.enable')
+  await cdp.send('Page.enable')
+  await cdp.send('Log.enable')
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: options.width,
+    height: options.height,
+    deviceScaleFactor: options.scale,
+    mobile: true,
+  })
+  await cdp.send('Page.navigate', { url: options.url })
+  await waitFor(() => cdp.events.some((event) => event.method === 'Page.loadEventFired'), 15000)
+  await new Promise((resolve) => setTimeout(resolve, options.wait))
+  // 布局断言：真机 WebView 曾把 html/body 高度解析成 0（整页被裁剪成黑屏），这里必须非 0。
+  const layoutResult = await cdp.send('Runtime.evaluate', {
+    expression: `(() => ({
+      htmlHeight: getComputedStyle(document.documentElement).height,
+      bodyHeight: getComputedStyle(document.body).height,
+      appHeight: getComputedStyle(document.documentElement).getPropertyValue('--app-height').trim(),
+      innerHeight: window.innerHeight,
+      innerWidth: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      appBox: (() => { const el = document.getElementById('app'); return el ? el.getBoundingClientRect().height : null })()
+    }))()`,
+    returnByValue: true,
+  })
+  const layout = layoutResult.result?.value ?? {}
+  console.log('LAYOUT:', JSON.stringify(layout))
+  if (layout.bodyHeight === '0px' || layout.htmlHeight === '0px' || layout.appBox === 0) {
+    console.error('LAYOUT FAILED: html/body/#app 高度为 0（WebView 视口单位 / 百分比高度 bug）')
+    process.exitCode = 1
+  }
+  if (typeof layout.scrollWidth === 'number' && typeof layout.innerWidth === 'number' && layout.scrollWidth > layout.innerWidth + 1) {
+    console.error(`LAYOUT FAILED: 出现横向滚动 scrollWidth=${layout.scrollWidth} innerWidth=${layout.innerWidth}`)
+    process.exitCode = 1
+  }
+  if (options.anchorTest) {
+    // 链接回归：同源文件链接必须 preventDefault 后打开应用内预览（[data-preview]），
+    // 打开预览时不能下载；只有点预览页右上角下载图标才允许下载 1 次。
+    // 外链必须 preventDefault 后交给系统浏览器；DOM 里不允许出现 target="_blank"。
+    const readNav = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `({
+          href: location.href,
+          hash: location.hash,
+          navCount: performance.getEntriesByType('navigation').length,
+          route: window.__dshUiState ? window.__dshUiState().route : null
+        })`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const readPreview = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const panel = document.querySelector('[data-preview]')
+          if (!panel) return { open: false }
+          const title = panel.querySelector('[data-preview-title]')
+          return {
+            open: true,
+            title: (title?.textContent ?? '').trim(),
+            markdown: panel.querySelectorAll('.preview-md').length,
+            code: panel.querySelectorAll('.preview-code-block').length,
+            image: panel.querySelectorAll('.preview-image').length,
+            pdf: panel.querySelectorAll('.preview-pdf-page').length,
+            info: panel.querySelectorAll('.preview-info').length,
+            error: panel.querySelectorAll('.preview-error').length
+          }
+        })()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const readDownloads = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: '({ list: window.__probeDownloads ?? [], count: (window.__probeDownloads ?? []).length })',
+        returnByValue: true,
+      })
+      return result.result?.value ?? { list: [], count: 0 }
+    }
+    const before = await readNav()
+    const targetBlankResult = await cdp.send('Runtime.evaluate', {
+      expression: 'document.querySelectorAll(\'a[target="_blank"]\').length',
+      returnByValue: true,
+    })
+    const targetBlankCount = targetBlankResult.result?.value ?? 0
+    console.log('ANCHOR-TARGET-BLANK:', targetBlankCount)
+    if (targetBlankCount > 0) {
+      console.error(`ANCHOR FAILED: 还有 ${targetBlankCount} 个 target="_blank" 链接（WebView 会整页导航）`)
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        window.__probeDownloads = []
+        const proto = HTMLAnchorElement.prototype
+        if (!proto.__probePatched) {
+          proto.__probePatched = true
+          const original = proto.click
+          proto.__probeOriginalClick = original
+          proto.click = function () {
+            try { window.__probeDownloads.push({ href: this.href, download: this.download }) } catch {}
+            return original.call(this)
+          }
+        }
+        return true
+      })()`,
+      returnByValue: true,
+    })
+    const clickResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const host = document.getElementById('messages') ?? document.body
+        const anchor = document.createElement('a')
+        anchor.id = 'probe-file-anchor'
+        anchor.href = '/m/docs/VERIFICATION.md'
+        anchor.textContent = 'docs/VERIFICATION.md'
+        host.appendChild(anchor)
+        const event = new MouseEvent('click', { cancelable: true, bubbles: true })
+        anchor.dispatchEvent(event)
+        return { defaultPrevented: event.defaultPrevented, href: anchor.href }
+      })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 2200))
+    const after = await readNav()
+    const click = clickResult.result?.value ?? null
+    const preview = await readPreview()
+    const downloadsOpened = await readDownloads()
+    console.log('ANCHOR-FILE:', JSON.stringify({ before, click, after, preview, downloads: downloadsOpened.count }))
+    if (before === null || after === null || click === null) {
+      console.error('ANCHOR FAILED: 无法读取导航状态')
+      process.exitCode = 1
+    } else {
+      if (click.defaultPrevented !== true) {
+        console.error('ANCHOR FAILED: 同源文件链接没有被 preventDefault（会整页导航）')
+        process.exitCode = 1
+      }
+      if (after.href !== before.href || after.hash !== before.hash) {
+        console.error(`ANCHOR FAILED: 点击文件链接后页面地址变了 (${before.href} -> ${after.href})`)
+        process.exitCode = 1
+      }
+      if (after.navCount !== before.navCount) {
+        console.error('ANCHOR FAILED: 点击文件链接后发生了整页导航')
+        process.exitCode = 1
+      }
+      if (before.route !== null && after.route !== before.route) {
+        console.error(`ANCHOR FAILED: 路由从 ${String(before.route)} 变成了 ${String(after.route)}`)
+        process.exitCode = 1
+      }
+      if (preview === null || preview.open !== true) {
+        console.error('ANCHOR FAILED: 点击文件链接后没有打开应用内预览页（[data-preview]）')
+        process.exitCode = 1
+      }
+      if (downloadsOpened.count !== 0) {
+        console.error(`ANCHOR FAILED: 打开预览时自动触发了 ${downloadsOpened.count} 次下载（应只在点下载图标时下载）`)
+        process.exitCode = 1
+      }
+    }
+    if (preview !== null && preview.open === true) {
+      await cdp.send('Runtime.evaluate', {
+        expression: 'document.querySelector(\'[data-preview-action="download"]\')?.click()',
+        returnByValue: true,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      const downloadsAfter = await readDownloads()
+      console.log('ANCHOR-DOWNLOAD:', JSON.stringify({ count: downloadsAfter.count, first: downloadsAfter.list[0] ?? null }))
+      if (downloadsAfter.count !== 1) {
+        console.error(`ANCHOR FAILED: 点预览页下载图标后应下载 1 次，实际 ${downloadsAfter.count} 次`)
+        process.exitCode = 1
+      }
+      await cdp.send('Runtime.evaluate', {
+        expression: 'document.querySelector(\'[data-preview-action="close"]\')?.click()',
+        returnByValue: true,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const afterClose = await readNav()
+      const previewGone = await readPreview()
+      if (previewGone !== null && previewGone.open === true) {
+        console.error('ANCHOR FAILED: 预览页返回按钮没有关闭预览')
+        process.exitCode = 1
+      }
+      if (before !== null && afterClose !== null && afterClose.href !== before.href) {
+        console.error('ANCHOR FAILED: 关闭预览后地址变了（应保留原会话路由）')
+        process.exitCode = 1
+      }
+    }
+    const externalResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const opened = []
+        const original = window.open
+        window.open = (url) => { opened.push(String(url)); return null }
+        const anchor = document.createElement('a')
+        anchor.href = 'https://example.com/'
+        anchor.textContent = 'external'
+        document.body.appendChild(anchor)
+        const event = new MouseEvent('click', { cancelable: true, bubbles: true })
+        anchor.dispatchEvent(event)
+        window.open = original
+        return { defaultPrevented: event.defaultPrevented, opened }
+      })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const external = externalResult.result?.value ?? null
+    const afterExternal = await readNav()
+    console.log('ANCHOR-EXTERNAL:', JSON.stringify({ external, afterExternal }))
+    if (external === null || external.defaultPrevented !== true) {
+      console.error('ANCHOR FAILED: 外链没有被 preventDefault（WebView 会整页导航）')
+      process.exitCode = 1
+    }
+    if (external !== null && Array.isArray(external.opened) && external.opened.length === 0) {
+      console.error('ANCHOR FAILED: 外链没有交给系统浏览器（bridge.openUrl 未被调用）')
+      process.exitCode = 1
+    }
+    if (before !== null && afterExternal !== null && afterExternal.href !== before.href) {
+      console.error('ANCHOR FAILED: 点击外链后本页地址被导航')
+      process.exitCode = 1
+    }
+  }
+  if (options.previewTest) {
+    // 附件文件卡回归：点击卡片打开预览（不下载），点下载图标才下载 1 次。
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        window.__probeDownloads = []
+        const proto = HTMLAnchorElement.prototype
+        if (!proto.__probePatched) {
+          proto.__probePatched = true
+          const original = proto.click
+          proto.__probeOriginalClick = original
+          proto.click = function () {
+            try { window.__probeDownloads.push({ href: this.href, download: this.download }) } catch {}
+            return original.call(this)
+          }
+        }
+        return true
+      })()`,
+      returnByValue: true,
+    })
+    const cardResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const card = document.querySelector('.file-card')
+        if (!card) return { found: false }
+        card.click()
+        return { found: true, name: card.getAttribute('data-name') ?? '' }
+      })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 2200))
+    const previewResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const panel = document.querySelector('[data-preview]')
+        if (!panel) return { open: false, downloads: (window.__probeDownloads ?? []).length }
+        return {
+          open: true,
+          title: (panel.querySelector('[data-preview-title]')?.textContent ?? '').trim(),
+          downloads: (window.__probeDownloads ?? []).length
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const card = cardResult.result?.value ?? { found: false }
+    const preview = previewResult.result?.value ?? { open: false }
+    console.log('PREVIEW-FILE-CARD:', JSON.stringify({ card, preview }))
+    if (card.found !== true) {
+      console.error('PREVIEW FAILED: 页面上没有 .file-card（无法验证附件文件卡预览）')
+      process.exitCode = 1
+    } else if (preview.open !== true) {
+      console.error('PREVIEW FAILED: 点击文件卡后没有打开应用内预览页')
+      process.exitCode = 1
+    } else {
+      if (preview.downloads !== 0) {
+        console.error(`PREVIEW FAILED: 打开预览时自动触发了 ${preview.downloads} 次下载`)
+        process.exitCode = 1
+      }
+      await cdp.send('Runtime.evaluate', {
+        expression: 'document.querySelector(\'[data-preview-action="download"]\')?.click()',
+        returnByValue: true,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      const afterDownload = await cdp.send('Runtime.evaluate', {
+        expression: '({ count: (window.__probeDownloads ?? []).length, first: (window.__probeDownloads ?? [])[0] ?? null })',
+        returnByValue: true,
+      })
+      const downloads = afterDownload.result?.value ?? { count: 0 }
+      console.log('PREVIEW-FILE-CARD-DOWNLOAD:', JSON.stringify(downloads))
+      if (downloads.count !== 1) {
+        console.error(`PREVIEW FAILED: 点预览页下载图标后应下载 1 次，实际 ${downloads.count} 次`)
+        process.exitCode = 1
+      }
+      await cdp.send('Runtime.evaluate', {
+        expression: 'document.querySelector(\'[data-preview-action="close"]\')?.click()',
+        returnByValue: true,
+      })
+    }
+  }
+  if (options.subagentTest) {
+    // 子代理（subagent）会话回归：列表显示「子代理」标记；打开后只读（无 composer、无写操作入口）；
+    // 普通会话不受影响。
+    const evalValue = async (expression) => {
+      const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true })
+      return result.result?.value ?? null
+    }
+    const listInfo = await evalValue(`(() => {
+      const subGroups = [...document.querySelectorAll('.sub-group')].map((node) => ({
+        ws: node.getAttribute('data-sub-workspace') ?? '',
+        open: node.open === true,
+        title: node.querySelector('.sub-group-title')?.textContent ?? '',
+        renderedRows: node.querySelectorAll('.session-row').length
+      }))
+      const headings = [...document.querySelectorAll('.ws-title')].map((node) => node.textContent ?? '')
+      const designRow = document.querySelector('.session-row[data-id="s_thome_design"]')
+      return {
+        renderedSubRows: document.querySelectorAll('.session-row[data-subagent="1"]').length,
+        subGroups,
+        openGroups: subGroups.filter((group) => group.open).length,
+        ws1Group: subGroups.find((group) => group.ws === 'ws_1') ?? null,
+        thomeHeading: headings.find((text) => text.includes('Thomemoria')) ?? null,
+        thomeGroup: subGroups.some((group) => group.ws === 'ws_thome'),
+        thomeSubTitle: subGroups.find((group) => group.ws === 'ws_thome')?.title ?? null,
+        designFlat: designRow !== null && designRow.closest('.sub-group') === null,
+        designHasBadge: designRow !== null && designRow.querySelector('.row-sub') !== null,
+        mathHeadingShown: headings.some((text) => text.includes('数学一轮复习')),
+        mathGroupShown: subGroups.some((group) => group.ws.includes('math')),
+        mathRowShown: document.querySelector('.session-row[data-id="s_sub_math_1"]') !== null,
+        mixNormal: document.querySelector('.session-row[data-id="s_mix_1"]') !== null,
+        mixGroup: subGroups.some((group) => group.ws.includes('mixed')),
+        composerOnList: document.getElementById('composer') !== null,
+        storedOpen: (() => { try { return JSON.parse(localStorage.getItem('dsh.subagentOpen') ?? '[]') } catch { return null } })()
+      }
+    })()`)
+    console.log('SUBAGENT-LIST:', JSON.stringify(listInfo))
+    if (listInfo === null) {
+      console.error('SUBAGENT FAILED: 无法读取会话列表状态')
+      process.exitCode = 1
+    } else {
+      if (listInfo.subGroups.length < 3) {
+        console.error(`SUBAGENT FAILED: 「子代理 N」折叠行数量不足（${listInfo.subGroups.length}，期望 ≥3）`)
+        process.exitCode = 1
+      }
+      if (listInfo.openGroups !== 0 || listInfo.renderedSubRows !== 0) {
+        console.error('SUBAGENT FAILED: 子代理会话默认没有收起（或收起时仍渲染了行）')
+        process.exitCode = 1
+      }
+      if (listInfo.ws1Group === null || String(listInfo.ws1Group.title).includes('子代理') === false) {
+        console.error('SUBAGENT FAILED: 工作区末尾没有「子代理 N」折叠行')
+        process.exitCode = 1
+      }
+      if (String(listInfo.thomeHeading ?? '').includes('Thomemoria') === false || listInfo.thomeGroup !== true) {
+        console.error('SUBAGENT FAILED: 只有子代理的真实工作区（Thomemoria）没有显示')
+        process.exitCode = 1
+      }
+      if (String(listInfo.thomeSubTitle ?? '').includes('子代理 1') === false) {
+        console.error(`SUBAGENT FAILED: Thomemoria 的折叠组标题不对（${String(listInfo.thomeSubTitle)}）`)
+        process.exitCode = 1
+      }
+      if (listInfo.designFlat !== true || listInfo.designHasBadge !== false) {
+        console.error('SUBAGENT FAILED: 只有 parentSessionId 的「设计agent」被错误收进子代理组（应平铺、无子代理徽标）')
+        process.exitCode = 1
+      }
+      if (listInfo.mathHeadingShown !== false || listInfo.mathGroupShown !== false || listInfo.mathRowShown !== false) {
+        console.error('SUBAGENT FAILED: 只有子代理的 dir: 兜底工作区没有被隐藏')
+        process.exitCode = 1
+      }
+      if (listInfo.mixNormal !== true || listInfo.mixGroup !== true) {
+        console.error('SUBAGENT FAILED: 含普通会话的 dir: 兜底工作区被误伤')
+        process.exitCode = 1
+      }
+      if (listInfo.composerOnList !== false) {
+        console.error('SUBAGENT FAILED: 列表页出现了 composer')
+        process.exitCode = 1
+      }
+    }
+    await evalValue(`(() => { document.querySelector('.session-row[data-id="s_thome_design"]')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    const designInfo = await evalValue(`(() => ({
+      hash: location.hash,
+      title: document.getElementById('session-title')?.textContent ?? null,
+      sub: document.getElementById('session-sub')?.textContent ?? null,
+      composer: document.getElementById('composer') !== null,
+      composerInput: document.getElementById('composer-input') !== null,
+      readonlyNote: document.getElementById('readonly-note') !== null
+    }))()`)
+    console.log('SUBAGENT-PARENT-ONLY-SESSION:', JSON.stringify(designInfo))
+    if (designInfo === null) {
+      console.error('SUBAGENT FAILED: 无法读取「设计agent」会话页')
+      process.exitCode = 1
+    } else {
+      if (String(designInfo.hash).includes('s_thome_design') === false) {
+        console.error(`SUBAGENT FAILED: 打开「设计agent」后路由不对（${designInfo.hash}）`)
+        process.exitCode = 1
+      }
+      if (designInfo.title !== '设计agent') {
+        console.error(`SUBAGENT FAILED: 「设计agent」标题异常（${String(designInfo.title)}）`)
+        process.exitCode = 1
+      }
+      if (String(designInfo.sub ?? '').includes('子代理')) {
+        console.error('SUBAGENT FAILED: 只有 parentSessionId 的普通会话头部仍显示「子代理」')
+        process.exitCode = 1
+      }
+      if (designInfo.composer !== true || designInfo.composerInput !== true || designInfo.readonlyNote !== false) {
+        console.error('SUBAGENT FAILED: 只有 parentSessionId 的普通会话被当成只读（应显示 composer 且可输入）')
+        process.exitCode = 1
+      }
+    }
+    await evalValue(`(location.hash = '#/', true)`)
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    await evalValue(`(() => { document.querySelector('.sub-group[data-sub-workspace="ws_1"] > summary')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const expanded = await evalValue(`(() => {
+      const group = document.querySelector('.sub-group[data-sub-workspace="ws_1"]')
+      const row = document.querySelector('.session-row[data-id="s_sub_1"]')
+      return {
+        open: group?.open === true,
+        rowVisible: row !== null && row.getClientRects().length > 0,
+        rowTitle: row?.querySelector('.row-title')?.textContent ?? null,
+        rowBadge: row?.querySelector('.row-sub')?.textContent ?? null,
+        stored: (() => { try { return JSON.parse(localStorage.getItem('dsh.subagentOpen') ?? '[]') } catch { return null } })()
+      }
+    })()`)
+    console.log('SUBAGENT-EXPAND:', JSON.stringify(expanded))
+    if (expanded === null || expanded.open !== true || expanded.rowVisible !== true) {
+      console.error('SUBAGENT FAILED: 点开「子代理 N」后没有显示子代理行')
+      process.exitCode = 1
+    }
+    if (expanded !== null && (expanded.rowBadge !== '子代理' || String(expanded.rowTitle).includes('设计agent') === false)) {
+      console.error('SUBAGENT FAILED: 展开后的子代理行缺少「子代理」标记或标题异常')
+      process.exitCode = 1
+    }
+    if (expanded !== null && Array.isArray(expanded.stored) && expanded.stored.includes('ws_1') === false) {
+      console.error('SUBAGENT FAILED: 子代理折叠组的展开状态没有写入 localStorage')
+      process.exitCode = 1
+    }
+    await evalValue(`(() => { document.querySelector('.sub-group[data-sub-workspace="ws_2"] > summary')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const fallbackInfo = await evalValue(`(() => ({
+      sub2Visible: (document.querySelector('.session-row[data-id="s_sub_2"]')?.getClientRects().length ?? 0) > 0
+    }))()`)
+    console.log('SUBAGENT-FALLBACK:', JSON.stringify(fallbackInfo))
+    if (fallbackInfo === null || fallbackInfo.sub2Visible !== true) {
+      console.error('SUBAGENT FAILED: 未出现在 workspace.sessionIds 里的子代理会话没有被兜底显示')
+      process.exitCode = 1
+    }
+    await evalValue(`(() => { document.querySelector('.session-row[data-id="s_sub_1"]')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    const sessionInfo = await evalValue(`(() => ({
+      hash: location.hash,
+      title: document.getElementById('session-title')?.textContent ?? null,
+      sub: document.getElementById('session-sub')?.textContent ?? null,
+      composer: document.getElementById('composer') !== null,
+      composerInput: document.getElementById('composer-input') !== null,
+      readonlyNote: document.getElementById('readonly-note')?.textContent ?? null,
+      parentLink: document.querySelector('.readonly-parent')?.getAttribute('href') ?? null,
+      msgs: document.querySelectorAll('#messages .msg').length,
+      route: window.__dshUiState ? window.__dshUiState().route : null
+    }))()`)
+    console.log('SUBAGENT-SESSION:', JSON.stringify(sessionInfo))
+    if (sessionInfo === null) {
+      console.error('SUBAGENT FAILED: 无法读取子代理会话页状态')
+      process.exitCode = 1
+    } else {
+      if (String(sessionInfo.hash).includes('s_sub_1') === false) {
+        console.error(`SUBAGENT FAILED: 打开子代理会话后路由不对（${sessionInfo.hash}）`)
+        process.exitCode = 1
+      }
+      if (sessionInfo.composer !== false || sessionInfo.composerInput !== false) {
+        console.error('SUBAGENT FAILED: 子代理会话仍然显示 composer（应只读）')
+        process.exitCode = 1
+      }
+      if (String(sessionInfo.readonlyNote ?? '').includes('子代理会话') === false) {
+        console.error('SUBAGENT FAILED: 子代理会话没有显示「子代理会话，只能查看」提示')
+        process.exitCode = 1
+      }
+      if (sessionInfo.title !== '设计agent') {
+        console.error(`SUBAGENT FAILED: 子代理会话标题异常（${String(sessionInfo.title)}）`)
+        process.exitCode = 1
+      }
+      if (String(sessionInfo.sub ?? '').includes('子代理') === false) {
+        console.error('SUBAGENT FAILED: 会话页头部没有「子代理」标识')
+        process.exitCode = 1
+      }
+      if (sessionInfo.msgs < 3) {
+        console.error(`SUBAGENT FAILED: 子代理历史消息没有渲染（${sessionInfo.msgs} 条）`)
+        process.exitCode = 1
+      }
+      if (sessionInfo.parentLink === null || String(sessionInfo.parentLink).includes('s_1') === false) {
+        console.error('SUBAGENT FAILED: 只读提示里没有「回到父会话」链接')
+        process.exitCode = 1
+      }
+    }
+    await evalValue(`(() => { document.querySelector('[data-action="session-menu"]')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const menuInfo = await evalValue(`(() => ({
+      labels: [...document.querySelectorAll('.sheet-item-label')].map((node) => node.textContent),
+      hasReadonlyItem: [...document.querySelectorAll('.sheet-item')].some((node) => node.textContent.includes('只读'))
+    }))()`)
+    console.log('SUBAGENT-MENU:', JSON.stringify(menuInfo))
+    const forbidden = ['重命名', '置顶', '切换模型', '归档', '停止当前回合']
+    if (menuInfo === null) {
+      console.error('SUBAGENT FAILED: 无法读取会话菜单')
+      process.exitCode = 1
+    } else {
+      for (const label of forbidden) {
+        if (menuInfo.labels.some((text) => String(text).includes(label))) {
+          console.error(`SUBAGENT FAILED: 子代理会话菜单仍包含写操作「${label}」`)
+          process.exitCode = 1
+        }
+      }
+      if (menuInfo.hasReadonlyItem !== true) {
+        console.error('SUBAGENT FAILED: 子代理会话菜单没有只读说明项')
+        process.exitCode = 1
+      }
+    }
+    await evalValue(`(() => { const item = [...document.querySelectorAll('.sheet-item')].find((node) => node.textContent.includes('只读')); item?.click(); return item !== undefined })()`)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const toastText = await evalValue(`(document.getElementById('toast-root')?.textContent ?? '').trim()`)
+    console.log('SUBAGENT-TOAST:', JSON.stringify(toastText))
+    if (String(toastText).includes('子代理会话只能查看') === false) {
+      console.error('SUBAGENT FAILED: 点击只读项没有出现中文提示「子代理会话只能查看」')
+      process.exitCode = 1
+    }
+    await evalValue(`(location.hash = '#/', true)`)
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const backInfo = await evalValue(`(() => ({
+      ws1Open: document.querySelector('.sub-group[data-sub-workspace="ws_1"]')?.open === true,
+      sub1Visible: (document.querySelector('.session-row[data-id="s_sub_1"]')?.getClientRects().length ?? 0) > 0
+    }))()`)
+    console.log('SUBAGENT-BACK:', JSON.stringify(backInfo))
+    if (backInfo === null || backInfo.ws1Open !== true) {
+      console.error('SUBAGENT FAILED: 返回列表后子代理折叠组的展开状态没有保留')
+      process.exitCode = 1
+    }
+    await evalValue(`(() => { document.querySelector('.session-row[data-id="s_3"]')?.click(); return true })()`)
+    await new Promise((resolve) => setTimeout(resolve, 2200))
+    const normalInfo = await evalValue(`(() => ({
+      composer: document.getElementById('composer') !== null,
+      readonlyNote: document.getElementById('readonly-note') !== null,
+      title: document.getElementById('session-title')?.textContent ?? null
+    }))()`)
+    console.log('SUBAGENT-NORMAL:', JSON.stringify(normalInfo))
+    if (normalInfo === null || normalInfo.composer !== true || normalInfo.readonlyNote !== false) {
+      console.error('SUBAGENT FAILED: 普通会话的 composer 被误伤')
+      process.exitCode = 1
+    }
+  }
+  if (options.touchScroll) {
+    // 触摸回归：① DOM touch 手势会打开/关闭 userScrolling；② 用户滚动离开底部后不能仍处于吸底；
+    // ③ 滚回底部后吸底恢复。滚动本身用 synthesizeScrollGesture（原始 touch 事件在无头模式下不驱动合成滚动）。
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+    const readState = async () => {
+      const result = await cdp.send('Runtime.evaluate', { expression: 'window.__dshUiState ? window.__dshUiState() : null', returnByValue: true })
+      return result.result?.value ?? null
+    }
+    const before = await readState()
+    if (before === null) {
+      console.log('TOUCH: skipped (not a session page)')
+    } else {
+      const centerX = Math.round(options.width / 2)
+      const fromY = Math.round(options.height * 0.72)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: centerX, y: fromY, id: 1 }] })
+      for (let step = 1; step <= 6; step += 1) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: centerX, y: fromY - step * 30, id: 1 }] })
+        await new Promise((resolve) => setTimeout(resolve, 16))
+      }
+      const during = await readState()
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      console.log('TOUCH-GESTURE:', JSON.stringify({ during }))
+      if (during === null || during.userScrolling !== true) {
+        console.error('TOUCH FAILED: touchstart 未开启 userScrolling（流式期间会与用户手势抢滚动）')
+        process.exitCode = 1
+      }
+      // 无头模式下合成滚动手势偶尔不驱动滚动；依次尝试 wheel / synthesizeScrollGesture / 直接改 scrollTop，
+      // 三者都会触发浏览器原生 scroll 事件，足够覆盖「用户滚离底部 → 关闭吸底」的逻辑。
+      const scrollUp = async () => {
+        const scrollTo = async (top) => {
+          await cdp.send('Runtime.evaluate', {
+            expression: `(() => { const el = document.getElementById('doc-scroll'); if (el) el.scrollTop = ${top}; })()`,
+            returnByValue: true,
+          })
+        }
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          x: centerX,
+          y: Math.round(options.height * 0.6),
+          deltaX: 0,
+          deltaY: -420,
+        })
+        await new Promise((resolve) => setTimeout(resolve, 450))
+        let state = await readState()
+        if (typeof state?.scrollTop === 'number' && state.scrollTop <= before.scrollTop + 20) {
+          await cdp.send('Input.synthesizeScrollGesture', {
+            x: centerX,
+            y: Math.round(options.height * 0.6),
+            xDistance: 0,
+            yDistance: 420,
+            speed: 800,
+            gestureSourceType: 'touch',
+          })
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          state = await readState()
+        }
+        if (typeof state?.scrollTop === 'number' && state.scrollTop <= before.scrollTop + 20) {
+          console.log('TOUCH-SCROLL: 合成滚动手势不可用，改用直接设置 scrollTop（仍会触发原生 scroll 事件）')
+          await scrollTo(Math.max(0, before.scrollTop - 420))
+          await new Promise((resolve) => setTimeout(resolve, 300))
+          state = await readState()
+        }
+        return state
+      }
+      const after = await scrollUp()
+      console.log('TOUCH-SCROLL:', JSON.stringify({ before, after }))
+      if (after === null) {
+        console.error('TOUCH FAILED: 无法读取滚动状态（window.__dshUiState 缺失）')
+        process.exitCode = 1
+      } else {
+        if (after.userScrolling !== false) {
+          console.error('TOUCH FAILED: 手势结束后 userScrolling 未复位')
+          process.exitCode = 1
+        }
+        if (typeof before.scrollTop === 'number' && (after.scrollTop ?? before.scrollTop) >= before.scrollTop - 20) {
+          console.error(`TOUCH FAILED: 回看历史没有产生滚动 (before=${before.scrollTop} after=${after.scrollTop})`)
+          process.exitCode = 1
+        }
+        if (after.stickToBottom !== false) {
+          console.error('TOUCH FAILED: 用户上滑后仍在吸底（流式期间会把页面拽回底部）')
+          process.exitCode = 1
+        }
+        await cdp.send('Runtime.evaluate', {
+          expression: '(() => { const el = document.getElementById("doc-scroll"); if (el) el.scrollTop = el.scrollHeight })()',
+          returnByValue: true,
+        })
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const end = await readState()
+        console.log('TOUCH-RESTICK:', JSON.stringify(end))
+        if (end !== null && end.stickToBottom !== true) {
+          console.error('TOUCH FAILED: 回到底部后吸底未恢复')
+          process.exitCode = 1
+        }
+      }
+    }
+  }
+  if (options.click !== undefined) {
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => { const el = document.querySelector(${JSON.stringify(options.click)}); if (!el) return 'missing'; el.click(); return 'clicked'; })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+  }
+  const textResult = await cdp.send('Runtime.evaluate', {
+    expression: 'document.body.innerText',
+    returnByValue: true,
+  })
+  if (options.evalExpr !== undefined) {
+    const evalResult = await cdp.send('Runtime.evaluate', {
+      expression: options.evalExpr,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    console.log('EVAL:', JSON.stringify(evalResult.result?.value ?? null))
+  }
+  const metrics = await cdp.send('Page.getLayoutMetrics')
+  const contentSize = metrics.cssContentSize ?? metrics.contentSize
+  const screenshot = await cdp.send('Page.captureScreenshot', {
+    format: 'png',
+    captureBeyondViewport: options.fullPage,
+    clip: options.fullPage === true
+      ? { x: 0, y: 0, width: contentSize.width, height: contentSize.height, scale: 1 }
+      : undefined,
+  })
+  fs.mkdirSync(path.dirname(options.out), { recursive: true })
+  fs.writeFileSync(options.out, Buffer.from(screenshot.data, 'base64'))
+  console.log('TEXT:', JSON.stringify(String(textResult.result?.value ?? '').slice(0, 1200)))
+  console.log('SCREENSHOT:', options.out)
+  cdp.close()
+} catch (error) {
+  console.error('PROBE FAILED:', String(error?.stack ?? error))
+  process.exitCode = 1
+} finally {
+  exitHandler()
+}

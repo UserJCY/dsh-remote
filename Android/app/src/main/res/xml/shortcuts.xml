@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_notification"
+        android:shortcutId="repair"
+        android:shortcutLongLabel="@string/web_repair"
+        android:shortcutShortLabel="@string/web_repair">
+        <intent
+            android:action="com.myprogram.dsh_remote.action.OPEN_PAIRING"
+            android:targetClass="com.myprogram.dsh_remote.MainActivity"
+            android:targetPackage="com.myprogram.dsh_remote" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_notification"
+        android:shortcutId="web"
+        android:shortcutLongLabel="@string/app_name"
+        android:shortcutShortLabel="@string/app_name">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.myprogram.dsh_remote.MainActivity"
+            android:targetPackage="com.myprogram.dsh_remote" />
+    </shortcut>
+</shortcuts>
