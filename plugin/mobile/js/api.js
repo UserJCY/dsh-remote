@@ -286,6 +286,26 @@ export class Api {
     return this.request('/api/v1/models')
   }
 
+  /** @param {string} id 会话 id @returns {Promise<any>} 上下文用量 */
+  context(id) {
+    return this.request(`/api/v1/sessions/${encodeURIComponent(id)}/context`)
+  }
+
+  /** @param {string} id 会话 id @returns {Promise<any>} 指令与技能目录 */
+  composerCatalog(id) {
+    return this.request(`/api/v1/sessions/${encodeURIComponent(id)}/composer`)
+  }
+
+  /**
+   * 执行一条斜杠指令（PROTOCOL §2.11）。
+   * @param {string} id 会话 id
+   * @param {string} line 完整命令行（含 /）
+   * @returns {Promise<any>} 结果
+   */
+  runCommand(id, line) {
+    return this.request(`/api/v1/sessions/${encodeURIComponent(id)}/commands`, { method: 'POST', body: { line } })
+  }
+
   /** @param {string[]} sessionIds 订阅的会话 @returns {Promise<any>} 结果 */
   watch(sessionIds) {
     return this.request('/api/v1/watch', { method: 'POST', body: { sessionIds } })

@@ -635,3 +635,27 @@ const isSub = (s) => s.header.origin === 'subagent' || s.header.parentSession !=
 - `ctx.typertGateway.hasLiveClient()` 是否等价"有浏览器在线"（名字如此，未逐行读实现）。
 - `userQuestions` 投影值的完整内部字段（`UserQuestionProjectionView` 未在 asar 展开）。
 - `deliverables/presented` 是否出现在 `follow` 的 records 中（理论上是 session 事件，未逐行验证 paginate 过滤）。
+
+---
+
+## 附录 B：上下文用量 / 指令目录 / 斜杠命令（task-5 实测契约）
+
+以下契约均从运行版 `app.asar`（0.2.2-rc.1）读出，并在真实网关上验证过形状；实现见 `plugin/lib/{sessions,bridge,live,transcript}.js`。
+
+### B.1 上下文用量（§2.9）
+- `sessionController.projections({sessionId})` → `null | {asOfSeq, values}`；`values.contextPressure = {pressureTokens?, projectedTokens?, contextWindow?}`，`values.contextBreakdown = {systemTokens, toolsTokens, messageTokens}`，`values.tokenUsage = {uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`（后者是整条日志累计，不直接当 pressure）。
+  - 来源：`node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js` L156–L165（zod 声明，`contextPressure` 字段语义注释齐全）。
+- `usedTokens = projectedTokens ?? pressureTokens`；`percent = min(100, round(usedTokens / contextWindow * 100))`；只报压力不报容量时省略 `percent`/`contextWindow`。
+- 冷会话/投影缺失的回退扫描：最后一条 `'request/context'` 事件 `data = {provider, model, contextWindow?, systemPromptUpdate?}`，最后一条 `assistant/message` 的 `data.usage = {inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?}`；`pressureTokens = inputTokens + cacheReadTokens + cacheWriteTokens`。
+- 上下文对象同时放进 `buildDetail` 与列表摘要（摘要用内存缓存，随 `session` 帧刷新）；`context: null` 表示新会话还没有任何模型请求。
+
+### B.2 斜杠命令（§2.10/§2.11）
+- 服务：`ctx.commands`（`@deepseek-ai/dsh-commands`）。
+  - `list(agent)` **同步**返回按 name 排序的 descriptor 数组：`{definitionId?, name, description, input?: {hint, attachments?}}`。
+  - `find(agent, name)` **同步**返回 definition（含 `handler`；未知名返回 `undefined`）。
+  - `execute(agent, line, submittedAttachments, signal)` **async**：内部 `parseCommand`（`/^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/u`）解析，成功先追加 `command/run {commandId, name, args?, source}`,结束后追加 `command/done {commandId, kind:'success'|'error', text?, sourceEventSeq?}`；语法/未知命令返回 `undefined` 且不写事件。源码：`app.asar` 内 `node_modules/@deepseek-ai/dsh-commands/lib/index.js`（`normalizeDefinition` ~L150、`list/find/execute` ~L287–L345）。
+  - 手机侧只把 4 个核心第一方命令归 `group:'command'`（compact/goal/plan/feedback，桌面固定顺序）；**其它所有 descriptor**（非核心第一方贡献、第三方插件、以及没有 `definitionId` 的命令）一律归 `group:'plugin'`，`plugin` 取已知中文映射或 definitionId 末段。实测运行实例中 FastFollow 的 `computer-use` descriptor **没有 `definitionId`**（`{name:'computer-use', description:'…', input:{hint:'[off|message]'}}`），因此按**命令名**做本地化映射（title 电脑操作、plugin FastFollow）——若将来它带上 `@deepseek-ai/dsh-computer-use` 定义 id，映射表已同时覆盖该 id。permission/export/model 桌面弹窗命令继续过滤。
+  - 执行语义：HTTP 只做“受理”（202），不 await handler（压缩可能持续数分钟）；结果靠 `command/run`/`command/done` 折叠成 `notice` 项推给手机（`transcript.js` 中 id=`cmd_<commandId>`, run→执行中、success→已完成、error→失败）。
+- 技能：`ctx.sessionSkillCatalog.list({sessionId}, signal)` → `{skills:[{name, description, whenToUse?, path?, modelInvocable}]}`，冷会话可读、不会唤醒 Agent。
+- Agent 解析：`sessionController.resolveAgent(sessionId)` → `{agent}` 或 `{error}`（`app.asar` `.../dsh-api-session-controller/lib/types/agent.js` L139–L160 附近）；冷会话会 resume，所以 composer 目录用 `agents.get(sessionId)`（不唤醒）决定是否走静态回退，只有执行命令时才允许 resolve/resume。
+- 只读守卫：`session readOnly`（origin==='subagent'）的会话拒绝 `POST /commands`（409 `subagent_read_only`）与所有写操作一致；远程控制关闭时 403。

@@ -1064,6 +1064,255 @@ async function offlineSuite() {
     return 'readOnly true subagent + writable seeded child + addresses'
   })
 
+  group('offline: context, composer & commands')
+  await check('contextOf prefers TokenMeter projections', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: 'D:\\proj' })
+    const service = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        sessionProjections: async () => ({
+          asOfSeq: 10,
+          values: {
+            contextPressure: { pressureTokens: 120000, projectedTokens: 123456, contextWindow: 1000000 },
+            contextBreakdown: { systemTokens: 8000, toolsTokens: 12000, messageTokens: 103456 },
+            modelSelection: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+          },
+        }),
+        sessionEvents: async () => ({ records: [], hasMore: false }),
+      },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    const context = await service.contextOf('s1')
+    assert.equal(context.usedTokens, 123456)
+    assert.equal(context.pressureTokens, 120000)
+    assert.equal(context.projectedTokens, 123456)
+    assert.equal(context.contextWindow, 1000000)
+    assert.equal(context.percent, 12)
+    assert.deepEqual(context.breakdown, { systemTokens: 8000, toolsTokens: 12000, messageTokens: 103456 })
+    assert.equal(context.model.provider, 'opencode-go')
+    assert.equal(context.model.model, 'deepseek-v4.1-flash')
+    return `used=${context.usedTokens} percent=${context.percent}% model=${context.model.model}`
+  })
+  await check('contextOf falls back to the transcript scan', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 'cold', updatedAt: 1, running: false, blank: false, cwd: 'D:\\proj' })
+    const records = [
+      { event: ev(1, 'request/context', { provider: 'p', model: 'm', contextWindow: 200000 }) },
+      {
+        event: ev(2, 'assistant/message', {
+          turn: 1,
+          step: 1,
+          message: { id: 'a', role: 'assistant', content: [{ type: 'text', text: 'ok' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+          usage: { inputTokens: 1000, outputTokens: 50, cacheReadTokens: 200, cacheWriteTokens: 30 },
+        }),
+      },
+    ]
+    const service = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        sessionAddress: (_row, sessionId) => ({ kind: 'session', sessionId }),
+        sessionProjections: async () => null,
+        sessionEvents: async () => ({ records, hasMore: false }),
+      },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    const context = await service.contextOf('cold')
+    assert.equal(context.pressureTokens, 1230, 'input + cacheRead + cacheWrite')
+    assert.equal(context.usedTokens, 1230)
+    assert.equal(context.contextWindow, 200000)
+    assert.equal(context.percent, 1)
+    assert.equal(context.model.provider, 'p')
+    const empty = new GatewayStore({ emit: () => {} })
+    empty.upsertSummary({ sessionId: 'blank', updatedAt: 1, running: false, blank: false })
+    const emptyService = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        sessionProjections: async () => null,
+        sessionEvents: async () => ({ records: [], hasMore: false }),
+      },
+      store: empty,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    assert.equal(await emptyService.contextOf('blank'), null, 'no usage and no window → null')
+    return `fallback pressure=${context.pressureTokens} window=${context.contextWindow}`
+  })
+  await check('composer catalog localizes, filters and groups commands', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: 'D:\\proj' })
+    const descriptors = [
+      { definitionId: '@deepseek-ai/dsh-command-compact', name: 'compact', description: 'compress the context' },
+      { definitionId: '@deepseek-ai/dsh-command-goal', name: 'goal', description: 'goal', input: { hint: '<目标描述>' } },
+      { definitionId: '@deepseek-ai/dsh-command-feedback', name: 'feedback', description: 'feedback', input: { hint: '<反馈内容>' } },
+      { definitionId: '@deepseek-ai/dsh-plan-mode', name: 'plan', description: 'plan', input: { hint: '<计划>' } },
+      { definitionId: '@deepseek-ai/dsh-permission-presets', name: 'permission', description: 'desktop popup' },
+      { definitionId: '@deepseek-ai/dsh-session-log-export', name: 'export', description: 'desktop popup' },
+      { name: 'model', description: 'desktop popup' },
+      { definitionId: '@acme/dsh-deploy', name: 'deploy', description: 'Run deployment', input: { hint: '<env>' } },
+      { name: 'custom', description: 'plain custom command' },
+      // Live FastFollow contribution: no definitionId, needs input, untranslated name.
+      { name: 'computer-use', description: 'Toggle computer use', input: { hint: '[off|message]' } },
+    ]
+    const service = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        liveAgent: () => ({ id: 'agent' }),
+        has: (name) => name === 'commands' || name === 'sessionSkillCatalog',
+        commandsList: () => descriptors,
+        skillCatalog: async () => [{ name: 'office-xlsx', description: 'Excel tables', modelInvocable: true }],
+      },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    const catalog = await service.composerCatalog('s1')
+    const names = catalog.commands.map((command) => command.name)
+    for (const hidden of ['permission', 'export', 'model']) assert.equal(names.includes(hidden), false, `hidden command ${hidden} filtered`)
+    const compact = catalog.commands.find((command) => command.name === 'compact')
+    assert.equal(compact.title, '压缩上下文')
+    assert.equal(compact.needsInput, false)
+    assert.equal(compact.group, 'command')
+    const goal = catalog.commands.find((command) => command.name === 'goal')
+    assert.equal(goal.title, '目标')
+    assert.equal(goal.needsInput, true)
+    assert.equal(goal.hint, '<目标描述>')
+    const deploy = catalog.commands.find((command) => command.name === 'deploy')
+    assert.equal(deploy.group, 'plugin')
+    assert.equal(deploy.plugin, 'dsh-deploy')
+    const plain = catalog.commands.find((command) => command.name === 'custom')
+    assert.equal(plain.group, 'plugin', 'every non-core command is a plugin row')
+    assert.equal(plain.title, 'custom')
+    assert.equal(plain.plugin, 'custom')
+    const computerUseSource = descriptors.find((descriptor) => descriptor.name === 'computer-use')
+    assert.equal(Object.hasOwn(computerUseSource, 'definitionId'), false, 'live computer-use descriptor carries no definitionId')
+    const computerUse = catalog.commands.find((command) => command.name === 'computer-use')
+    assert.equal(computerUse.group, 'plugin')
+    assert.equal(computerUse.title, '电脑操作')
+    assert.equal(computerUse.description, '开启或关闭 Computer Use')
+    assert.equal(computerUse.hint, '[off|message]')
+    assert.equal(computerUse.needsInput, true)
+    assert.equal(computerUse.plugin, 'FastFollow')
+    const pluginOrder = catalog.commands.filter((command) => command.group === 'plugin').map((command) => command.plugin)
+    assert.deepEqual(pluginOrder, ['custom', 'dsh-deploy', 'FastFollow'], 'plugin rows group by plugin label')
+    const commandNames = catalog.commands.filter((command) => command.group === 'command').map((command) => command.name)
+    assert.deepEqual(commandNames, ['compact', 'goal', 'plan', 'feedback'], 'only the four core commands stay group command')
+    const pluginIndex = catalog.commands.findIndex((command) => command.group === 'plugin')
+    const lastCommandIndex = catalog.commands.map((command) => command.group).lastIndexOf('command')
+    assert.ok(pluginIndex > lastCommandIndex, 'first-party command group sorts before plugin group')
+    const firstPartyOrder = catalog.commands
+      .filter((command) => ['compact', 'goal', 'plan', 'feedback'].includes(command.name))
+      .map((command) => command.name)
+    assert.deepEqual(firstPartyOrder, ['compact', 'goal', 'plan', 'feedback'], 'desktop first-party order')
+    assert.equal(catalog.skills.length, 1)
+    assert.equal(catalog.skills[0].title, 'office-xlsx')
+    assert.equal(catalog.skills[0].modelInvocable, true)
+    return `${names.join(',')} + ${catalog.skills.length} skill`
+  })
+  await check('composer catalog works cold with the static fallback', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 'cold', updatedAt: 1, running: false, blank: false })
+    const service = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        liveAgent: () => undefined,
+        has: (name) => name === 'sessionSkillCatalog',
+        skillCatalog: async () => ({ skills: [] }),
+      },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    const catalog = await service.composerCatalog('cold')
+    assert.deepEqual(catalog.commands.map((command) => command.name), ['compact', 'goal', 'plan', 'feedback'], 'desktop order')
+    assert.ok(catalog.commands.every((command) => command.group === 'command'))
+    return 'cold fallback: compact/goal/plan/feedback'
+  })
+  await check('transcript folds command run/done into notices', async () => {
+    const { foldTranscript } = await import(new URL('../plugin/lib/transcript.js', import.meta.url).href)
+    const events = [
+      ev(1, 'command/run', { commandId: 'c1', name: 'compact', source: { kind: 'user' } }),
+      ev(2, 'command/done', { commandId: 'c1', kind: 'success', text: '已压缩 3 条消息' }),
+      ev(3, 'command/run', { commandId: 'c2', name: 'goal', source: { kind: 'user' } }),
+      ev(4, 'command/done', { commandId: 'c2', kind: 'error', text: '缺少参数' }),
+      ev(5, 'command/run', { commandId: 'c3', name: 'plan', source: { kind: 'user' } }),
+    ]
+    const folded = foldTranscript(events, { sessionId: 's1', notices: 'essential' })
+    const done = folded.items.find((item) => item.id === 'cmd_c1')
+    assert.equal(done.role, 'system')
+    assert.equal(done.status, 'complete')
+    assert.equal(done.blocks[0].type, 'notice')
+    assert.equal(done.blocks[0].level, 'info')
+    assert.equal(done.blocks[0].text, '/compact 已完成：已压缩 3 条消息')
+    const failed = folded.items.find((item) => item.id === 'cmd_c2')
+    assert.equal(failed.status, 'error')
+    assert.equal(failed.blocks[0].level, 'error')
+    assert.equal(failed.blocks[0].text, '/goal 失败：缺少参数')
+    const running = folded.items.find((item) => item.id === 'cmd_c3')
+    assert.equal(running.status, 'running')
+    assert.equal(running.blocks[0].text, '/plan 执行中…')
+    return 'run/done merged per commandId; error + running states'
+  })
+  await check('executeCommandLine validates and admits asynchronously', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 's1', updatedAt: 1, running: false, blank: false })
+    const executed = []
+    const definitions = {
+      compact: { definitionId: '@deepseek-ai/dsh-command-compact', name: 'compact' },
+      permission: { definitionId: '@deepseek-ai/dsh-permission-presets', name: 'permission' },
+    }
+    const service = new SessionService({
+      bridge: {
+        defaultModel: () => null,
+        sandboxWorkspaceRoot: () => undefined,
+        liveAgent: () => ({ id: 'agent' }),
+        resolveAgent: async () => ({ agent: { id: 'resumed-agent' } }),
+        has: () => true,
+        commandFind: (_agent, name) => definitions[name],
+        executeCommand: async (_agent, line) => {
+          executed.push(line)
+          return { commandId: 'cmd-1', result: { kind: 'success' } }
+        },
+      },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    assert.deepEqual(await service.executeCommandLine('s1', 'compact'), { ok: false, code: 'unknown_command' })
+    assert.deepEqual(await service.executeCommandLine('s1', '/nope'), { ok: false, code: 'unknown_command' })
+    assert.deepEqual(await service.executeCommandLine('s1', '/permission'), { ok: false, code: 'unknown_command' })
+    const admitted = await service.executeCommandLine('s1', '/compact')
+    assert.deepEqual(admitted, { ok: true, accepted: true })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(executed, ['/compact'])
+    return `validation ok; admitted ${executed[0]}`
+  })
+
   group('offline: list grouping fallback')
   await check('sessions group by cwd when the registry is empty', async () => {
     const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
@@ -1601,6 +1850,79 @@ async function integrationSuite() {
       }
     }
     return response.json.hints === undefined ? 'no hints' : `hints=${Object.keys(response.json.hints).join(',')}`
+  })
+
+  group('context & composer (v1 additions)')
+  /** @type {Record<string, boolean>} */
+  let composerFeatures = {}
+  const ordinarySession = (snapshot?.sessions ?? []).find((session) => session.subagent !== true)
+  await check('GET /sessions/{id}/context', async () => {
+    const server = await request('GET', '/api/v1/server', { token: TOKEN })
+    composerFeatures = server.json?.features ?? {}
+    if (composerFeatures.context !== true) return 'skipped (features.context is false on this build)'
+    if (ordinarySession === undefined) return 'skipped (no ordinary session)'
+    const response = await request('GET', `/api/v1/sessions/${encodeURIComponent(ordinarySession.id)}/context`, { token: TOKEN })
+    assert.equal(response.status, 200, response.buffer.toString('utf8').slice(0, 200))
+    assert.ok(Object.hasOwn(response.json ?? {}, 'context'), 'context envelope')
+    const context = response.json.context
+    if (context !== null && context !== undefined) {
+      if (context.usedTokens !== undefined) assert.ok(Number.isFinite(context.usedTokens))
+      if (context.percent !== undefined) assert.ok(context.percent >= 0 && context.percent <= 100)
+      if (context.contextWindow !== undefined) assert.ok(context.contextWindow > 0)
+    }
+    return context === null || context === undefined ? 'context=null (new session)' : `used=${context.usedTokens ?? '?'} percent=${context.percent ?? '?'}`
+  })
+  await check('GET /sessions/{id}/composer', async () => {
+    if (composerFeatures.composer !== true) return 'skipped (features.composer is false on this build)'
+    if (ordinarySession === undefined) return 'skipped (no ordinary session)'
+    const response = await request('GET', `/api/v1/sessions/${encodeURIComponent(ordinarySession.id)}/composer`, { token: TOKEN })
+    assert.equal(response.status, 200, response.buffer.toString('utf8').slice(0, 200))
+    assert.ok(Array.isArray(response.json?.commands), 'commands array')
+    assert.ok(Array.isArray(response.json?.skills), 'skills array')
+    for (const command of response.json.commands) {
+      assert.equal(typeof command.name, 'string')
+      assert.equal(typeof command.title, 'string')
+      assert.equal(typeof command.needsInput, 'boolean')
+      assert.ok(command.group === 'command' || command.group === 'plugin', `group ${String(command.group)}`)
+    }
+    const pluginIndex = response.json.commands.findIndex((command) => command.group === 'plugin')
+    const lastCommandIndex = response.json.commands.map((command) => command.group).lastIndexOf('command')
+    assert.ok(pluginIndex === -1 || pluginIndex > lastCommandIndex, 'plugin commands sort after first-party ones')
+    return `${response.json.commands.length} commands, ${response.json.skills.length} skills`
+  })
+  await check('POST /sessions/{id}/commands validation', async () => {
+    if (composerFeatures.composer !== true) return 'skipped (features.composer is false on this build)'
+    if (ordinarySession === undefined) return 'skipped (no ordinary session)'
+    const noSlash = await request('POST', `/api/v1/sessions/${encodeURIComponent(ordinarySession.id)}/commands`, { token: TOKEN, body: { line: 'not-a-command' } })
+    assert.equal(noSlash.status, 200, noSlash.buffer.toString('utf8').slice(0, 200))
+    assert.deepEqual(noSlash.json, { ok: false, code: 'unknown_command' })
+    const unknown = await request('POST', `/api/v1/sessions/${encodeURIComponent(ordinarySession.id)}/commands`, { token: TOKEN, body: { line: '/definitely-unknown-xyz' } })
+    assert.equal(unknown.status, 200)
+    assert.equal(unknown.json?.code, 'unknown_command')
+    return 'no-slash and unknown name → 200 unknown_command'
+  })
+
+  await check('session detail and session SSE frame carry context', async () => {
+    if (composerFeatures.context !== true) return 'skipped (features.context is false on this build)'
+    if (ordinarySession === undefined) return 'skipped (no ordinary session)'
+    const detail = await request('GET', `/api/v1/sessions/${encodeURIComponent(ordinarySession.id)}`, { token: TOKEN })
+    assert.equal(detail.status, 200, detail.buffer.toString('utf8').slice(0, 200))
+    assert.ok(Object.hasOwn(detail.json?.session ?? {}, 'context'), 'detail embeds context')
+    const sse = new SseClient('/api/v1/events', TOKEN)
+    try {
+      await sse.ready
+      await sse.waitFor((event) => event.event === 'hello', 8000)
+      const watch = await request('POST', '/api/v1/watch', { token: TOKEN, body: { sessionIds: [ordinarySession.id] } })
+      assert.equal(watch.status, 200)
+      const frame = await sse.waitFor(
+        (event) => event.event === 'session' && event.json?.session?.id === ordinarySession.id,
+        12_000,
+      )
+      assert.ok(Object.hasOwn(frame.json.session, 'context'), 'session frame carries context')
+      return `detail+session frame context=${frame.json.session.context === null ? 'null' : 'object'}`
+    } finally {
+      sse.close()
+    }
   })
 
   if (WRITE) {

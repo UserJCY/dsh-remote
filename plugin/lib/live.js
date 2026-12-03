@@ -361,6 +361,13 @@ export class LiveService {
         this.scheduleSession(sessionId)
         break
       }
+      case 'command/done': {
+        // The command notice item is pushed by the watched follow stream; the
+        // session detail refresh carries the same settled lifecycle to anyone
+        // reading the session frame only.
+        this.scheduleSession(sessionId)
+        break
+      }
       default:
         break
     }
@@ -383,7 +390,15 @@ export class LiveService {
     }
     if (key === 'modelSelection' && typeof value?.provider === 'string' && typeof value?.model === 'string') {
       this.store.setModel(sessionId, value)
+      this.sessions.updateProjectionContext(sessionId, key, value)
       this.scheduleList()
+      this.scheduleSession(sessionId)
+      return
+    }
+    // TokenMeter projections drive the context ring (§2.9): recompute the
+    // cached context and let the throttled session push carry it to the phone.
+    if (key === 'contextPressure' || key === 'contextBreakdown' || key === 'tokenUsage') {
+      this.sessions.updateProjectionContext(sessionId, key, value)
       this.scheduleSession(sessionId)
     }
   }
@@ -910,12 +925,16 @@ export class LiveService {
     }
     // Item-producing durable events are broadcast immediately: the prompt's
     // user item must never wait behind a streaming flush for the same turn.
+    // Slash-command lifecycle events fold into notice items (§6), so they also
+    // push at once instead of waiting for the next turn boundary.
     if (
       event.type === 'turn/end'
       || event.type === 'assistant/message'
       || event.type === 'user/message'
       || event.type === 'system/message'
       || event.type === 'tool/result'
+      || event.type === 'command/run'
+      || event.type === 'command/done'
     ) {
       this.rebuildAndDiff(sessionId)
     }

@@ -9,11 +9,22 @@ import {
   fmtListTime,
   fmtBytes,
   fmtDuration,
+  fmtTokens,
   statusInfo,
   toolStatusInfo,
   plainPreview,
 } from './util.js'
 import { renderMarkdown, renderStreamingText } from './markdown.js'
+
+/** 输入区「指令与技能」入口图标（2×2 圆角方块网格，避免看起来像菜单）。 */
+const COMPOSER_TOOLS_ICON = [
+  '<svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true" focusable="false">',
+  '<rect x="1.5" y="1.5" width="6.2" height="6.2" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7" />',
+  '<rect x="10.3" y="1.5" width="6.2" height="6.2" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7" />',
+  '<rect x="1.5" y="10.3" width="6.2" height="6.2" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7" />',
+  '<rect x="10.3" y="10.3" width="6.2" height="6.2" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7" />',
+  '</svg>',
+].join('')
 
 /** @typedef {Record<string, any>} State */
 
@@ -339,6 +350,90 @@ export function listPage(state) {
 }
 
 /**
+ * 会话上下文用量（优先会话详情，其次列表摘要）；不可用时返回 null。
+ * @param {State} state 状态
+ * @returns {Record<string, any> | null} context
+ */
+export function sessionContext(state) {
+  const session = state.session ?? state.sessionSummary
+  const context = session?.context
+  if (context === null || typeof context !== 'object') return null
+  const percent = Number(context.percent)
+  if (!Number.isFinite(percent)) return null
+  return context
+}
+
+/**
+ * 顶栏上下文小圆环（放在 ⋯ 之前）。
+ * @param {State} state 状态
+ * @returns {string} HTML
+ */
+export function contextMeterHtml(state) {
+  if (state.features?.context === false) return ''
+  if (isReadOnlySession(state.session ?? state.sessionSummary)) return ''
+  const context = sessionContext(state)
+  if (context === null) return ''
+  const percent = Math.max(0, Math.min(100, Math.round(Number(context.percent) || 0)))
+  const tone = percent >= 90 ? ' is-danger' : percent >= 70 ? ' is-warn' : ''
+  const radius = 8
+  const circumference = 2 * Math.PI * radius
+  const offset = circumference * (1 - percent / 100)
+  return [
+    `<button type="button" class="ctx-meter${tone}" data-action="context-meter" aria-label="上下文用量 ${percent}%">`,
+    '<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">',
+    `<circle class="ctx-ring-track" cx="10" cy="10" r="${radius}" fill="none" stroke="currentColor" stroke-width="2.4" />`,
+    `<circle class="ctx-ring-fill" cx="10" cy="10" r="${radius}" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 10 10)" />`,
+    '</svg>',
+    `<span class="ctx-percent">${percent}%</span>`,
+    '</button>',
+  ].join('')
+}
+
+/**
+ * 上下文用量面板内容（底部弹层内嵌）。
+ * @param {State} state 状态
+ * @returns {string} HTML
+ */
+export function contextSheetHtml(state) {
+  const context = sessionContext(state)
+  if (context === null) return '<div class="ctx-empty">暂无上下文数据</div>'
+  const percent = Math.max(0, Math.min(100, Math.round(Number(context.percent) || 0)))
+  const used = Number(context.projectedTokens ?? context.pressureTokens ?? context.usedTokens)
+  const windowSize = Number(context.contextWindow)
+  const breakdown = context.breakdown !== null && typeof context.breakdown === 'object' ? context.breakdown : null
+  const systemTokens = Number(breakdown?.systemTokens)
+  const toolsTokens = Number(breakdown?.toolsTokens)
+  const messageTokens = Number(breakdown?.messageTokens)
+  const total = [systemTokens, toolsTokens, messageTokens].filter((value) => Number.isFinite(value) && value > 0).reduce((sum, value) => sum + value, 0)
+  const bar = total > 0
+    ? [
+        '<div class="ctx-bar" aria-hidden="true">',
+        `<span class="ctx-bar-seg is-system" style="width:${((systemTokens || 0) / total * 100).toFixed(2)}%"></span>`,
+        `<span class="ctx-bar-seg is-tools" style="width:${((toolsTokens || 0) / total * 100).toFixed(2)}%"></span>`,
+        `<span class="ctx-bar-seg is-messages" style="width:${((messageTokens || 0) / total * 100).toFixed(2)}%"></span>`,
+        '</div>',
+      ].join('')
+    : ''
+  const rows = []
+  const row = (label, value, tone) => {
+    if (!Number.isFinite(value) || value < 0) return
+    rows.push(`<div class="ctx-row"><span class="ctx-dot ${tone}"></span><span class="ctx-row-label">${label}</span><span class="ctx-row-value">~${fmtTokens(value)}</span></div>`)
+  }
+  row('系统提示词', systemTokens, 'is-system')
+  row('工具', toolsTokens, 'is-tools')
+  row('对话', messageTokens, 'is-messages')
+  return [
+    '<div class="ctx-sheet-body">',
+    '<div class="ctx-headline"><span class="ctx-headline-label">上下文已用</span><span class="ctx-headline-percent">' + percent + '%</span></div>',
+    `<div class="ctx-figures">~${fmtTokens(used)} / ${Number.isFinite(windowSize) && windowSize > 0 ? fmtTokens(windowSize) : '—'}</div>`,
+    bar,
+    rows.length > 0 ? `<div class="ctx-rows">${rows.join('')}</div>` : '',
+    '<div class="ctx-note">估算值</div>',
+    '</div>',
+  ].join('')
+}
+
+/**
  * 对话页头部。
  * @param {State} state 状态
  * @returns {string} HTML
@@ -361,6 +456,7 @@ export function sessionHeaderHtml(state) {
     `<h1 class="topbar-title" id="session-title">${esc(title)}</h1>`,
     `<div class="topbar-sub" id="session-sub">${esc(subParts.join(' · '))}</div>`,
     '</div>',
+    `<span class="ctx-meter-slot" id="context-meter-slot">${contextMeterHtml(state)}</span>`,
     '<button type="button" class="icon-btn" data-action="session-menu" aria-label="会话操作">⋯</button>',
     '</header>',
   ].join('')
@@ -958,11 +1054,19 @@ export function pendingHtml(state) {
  * @returns {string} HTML
  */
 export function composerHtml(state) {
+  const readonly = isReadOnlySession(state.session ?? state.sessionSummary)
+  // 入口始终渲染，由 app.js 按 features.composer/只读/不可用状态隐藏（避免 server 信息晚到时按钮缺失）。
+  const showTools = readonly === false
   return [
     '<footer class="composer" id="composer">',
     `<div class="attach-strip slot" id="attach-strip">${attachStripHtmlContent(state)}</div>`,
     '<div class="composer-box">',
+    '<div class="composer-side">',
+    showTools
+      ? `<button type="button" class="icon-btn composer-tools-btn" data-action="composer-tools" aria-label="指令与技能">${COMPOSER_TOOLS_ICON}</button>`
+      : '',
     '<button type="button" class="icon-btn attach-btn" data-action="attach" aria-label="添加附件">＋</button>',
+    '</div>',
     `<textarea id="composer-input" class="composer-input" rows="1" placeholder="发消息" enterkeyhint="send" autocomplete="off" autocapitalize="sentences" spellcheck="false"></textarea>`,
     '<button type="button" class="stop-btn" id="stop-btn" data-action="stop" aria-label="停止" hidden>■</button>',
     '<button type="button" class="send-btn" id="send-btn" data-action="send">发送</button>',

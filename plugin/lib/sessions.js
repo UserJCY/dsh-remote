@@ -10,6 +10,260 @@ import path from 'node:path'
 import { foldTranscript, guessMime, textOfContent, truncateText } from './transcript.js'
 import { GatewayError } from './errors.js'
 
+/** Localized first-party slash commands exposed to the phone composer. */
+const FIRST_PARTY_COMMANDS = Object.freeze([
+  {
+    definitionId: '@deepseek-ai/dsh-command-compact',
+    name: 'compact',
+    title: '压缩上下文',
+    description: '压缩较早的对话，释放上下文空间',
+    hint: null,
+    needsInput: false,
+  },
+  {
+    definitionId: '@deepseek-ai/dsh-command-goal',
+    name: 'goal',
+    title: '目标',
+    description: '设置或查看长期任务的目标',
+    hint: '<目标描述>',
+    needsInput: true,
+  },
+  {
+    definitionId: '@deepseek-ai/dsh-plan-mode',
+    name: 'plan',
+    title: '计划',
+    description: '切换计划模式：先规划再执行',
+    hint: '<计划>',
+    needsInput: true,
+  },
+  {
+    definitionId: '@deepseek-ai/dsh-command-feedback',
+    name: 'feedback',
+    title: '反馈',
+    description: '提交对本次会话的反馈',
+    hint: '<反馈内容>',
+    needsInput: true,
+  },
+])
+
+/** Known display data for non-core commands whose source plugin is identified. */
+const KNOWN_COMMAND_LOCALIZATIONS = Object.freeze({
+  // FastFollow contributes this command without a `definitionId`; localize by
+  // name so the phone shows a readable title instead of the raw command name.
+  'computer-use': {
+    title: '电脑操作',
+    description: '开启或关闭 Computer Use',
+    hint: '[off|message]',
+    plugin: 'FastFollow',
+  },
+  '@deepseek-ai/dsh-computer-use': {
+    title: '电脑操作',
+    description: '开启或关闭 Computer Use',
+    hint: '[off|message]',
+    plugin: 'FastFollow',
+  },
+})
+
+/** First-party commands whose UI is a desktop-only popup. */
+const HIDDEN_COMMAND_DEFINITION_IDS = new Set([
+  '@deepseek-ai/dsh-permission-presets',
+  '@deepseek-ai/dsh-session-log-export',
+])
+
+/** Command names that only make sense with a desktop popup. */
+const HIDDEN_COMMAND_NAMES = new Set(['permission', 'export', 'model'])
+
+/** Desktop ordering of the localized first-party commands. */
+const FIRST_PARTY_COMMAND_ORDER = new Map(FIRST_PARTY_COMMANDS.map((entry, index) => [entry.name, index]))
+
+/**
+ * Sort key for one composer command: first-party desktop order first, then any
+ * other first-party (`command`) rows, and plugin rows last.
+ * @param {object} item protocol command item.
+ * @returns {number} sort key.
+ */
+function commandOrderKey(item) {
+  const index = FIRST_PARTY_COMMAND_ORDER.get(item.name)
+  return index === undefined ? FIRST_PARTY_COMMANDS.length : index
+}
+
+/**
+ * Whether one command descriptor is a desktop-only popup command.
+ * @param {{name?: string, definitionId?: string}} descriptor command descriptor.
+ * @returns {boolean} hidden state.
+ */
+function isHiddenCommand(descriptor) {
+  const name = String(descriptor?.name ?? '').toLowerCase()
+  const definitionId = String(descriptor?.definitionId ?? '').toLowerCase()
+  if (HIDDEN_COMMAND_NAMES.has(name)) return true
+  if (HIDDEN_COMMAND_DEFINITION_IDS.has(definitionId)) return true
+  return /permission-presets|session-log-export|command-permission|command-export|command-model|dsh-model-switch/.test(definitionId)
+}
+
+/**
+ * Display label for a third-party command's owning plugin.
+ * @param {string} definitionId command definition id (`@scope/pkg/...`).
+ * @returns {string} label.
+ */
+function pluginLabelOf(definitionId) {
+  const trimmed = definitionId.replace(/\/+$/, '')
+  const slash = trimmed.lastIndexOf('/')
+  const base = slash === -1 ? trimmed : trimmed.slice(slash + 1)
+  return base === '' ? definitionId : base
+}
+
+/**
+ * Map one Host command descriptor onto the protocol composer item.
+ *
+ * Only the four core first-party commands keep `group:'command'`; every other
+ * descriptor (non-core first-party contributions such as `computer-use`, and
+ * third-party commands) is a plugin command, so the phone's 插件 section is
+ * populated. Hidden desktop-popup commands are filtered out.
+ * @param {object} descriptor Host descriptor (`{definitionId?, name, description, input?}`).
+ * @returns {object | undefined} protocol command item.
+ */
+function commandItemOf(descriptor) {
+  const name = typeof descriptor?.name === 'string' ? descriptor.name : ''
+  if (name === '' || isHiddenCommand(descriptor)) return undefined
+  const definitionId = typeof descriptor.definitionId === 'string' ? descriptor.definitionId : undefined
+  const hint = typeof descriptor?.input?.hint === 'string' && descriptor.input.hint !== '' ? descriptor.input.hint : null
+  const attachments = descriptor?.input?.attachments === true
+  const core = FIRST_PARTY_COMMANDS.find((entry) => entry.definitionId === definitionId || entry.name === name)
+  if (core !== undefined) {
+    return {
+      name,
+      title: core.title,
+      description: core.description,
+      hint: core.hint,
+      needsInput: core.needsInput,
+      attachments,
+      group: 'command',
+      plugin: null,
+    }
+  }
+  const localized = (definitionId === undefined ? undefined : KNOWN_COMMAND_LOCALIZATIONS[definitionId])
+    ?? KNOWN_COMMAND_LOCALIZATIONS[name]
+  const localizedHint = localized?.hint ?? hint
+  return {
+    name,
+    title: localized?.title ?? name,
+    description: localized?.description ?? (typeof descriptor?.description === 'string' ? descriptor.description : ''),
+    hint: localizedHint,
+    needsInput: localizedHint !== null,
+    attachments,
+    group: 'plugin',
+    plugin: localized?.plugin ?? pluginLabelOf(definitionId ?? name),
+  }
+}
+
+/**
+ * Static first-party catalog used while a session has no live Agent.
+ * @returns {object[]} protocol command items.
+ */
+function staticFirstPartyCommands() {
+  return FIRST_PARTY_COMMANDS.map((entry) => ({
+    name: entry.name,
+    title: entry.title,
+    description: entry.description,
+    hint: entry.hint,
+    needsInput: entry.needsInput,
+    attachments: false,
+    group: 'command',
+    plugin: null,
+  }))
+}
+
+/**
+ * Read one finite number from an untrusted value.
+ * @param {unknown} value candidate.
+ * @returns {number | undefined} finite number.
+ */
+function finiteNumber(value) {
+  return Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * Build the protocol context object from TokenMeter projection values.
+ * @param {object | null | undefined} values projection value bag.
+ * @returns {object | null} context object or null when no usage is known.
+ */
+export function contextFromProjectionValues(values) {
+  if (values === null || typeof values !== 'object') return null
+  const pressure = values.contextPressure
+  const breakdown = values.contextBreakdown
+  const pressureTokens = finiteNumber(pressure?.pressureTokens)
+  const projectedTokens = finiteNumber(pressure?.projectedTokens)
+  const contextWindow = finiteNumber(pressure?.contextWindow)
+  const usedTokens = projectedTokens ?? pressureTokens
+  const model = projectionModel(values.modelSelection)
+  return buildContext({ usedTokens, pressureTokens, projectedTokens, contextWindow, breakdown, model })
+}
+
+/**
+ * Build the protocol context object from the transcript fallback scan.
+ * @param {object[]} events transcript events.
+ * @param {{provider: string, model: string} | null} [fallbackModel] model from the summary cache.
+ * @returns {object | null} context object or null when no usage is known.
+ */
+export function contextFromEvents(events, fallbackModel) {
+  let requestContext
+  let usage
+  for (const event of events) {
+    if (event?.type === 'request/context' && event.data !== null && typeof event.data === 'object') requestContext = event.data
+    if (event?.type === 'assistant/message' && event.data?.usage !== null && typeof event.data?.usage === 'object') usage = event.data.usage
+  }
+  const pressureTokens = usage === undefined
+    ? undefined
+    : [usage.inputTokens, usage.cacheReadTokens, usage.cacheWriteTokens]
+      .map(finiteNumber)
+      .reduce((total, value) => total + (value ?? 0), 0)
+  const contextWindow = finiteNumber(requestContext?.contextWindow)
+  const model = typeof requestContext?.provider === 'string' && typeof requestContext?.model === 'string'
+    ? { provider: requestContext.provider, model: requestContext.model }
+    : fallbackModel ?? undefined
+  return buildContext({
+    usedTokens: pressureTokens,
+    pressureTokens,
+    projectedTokens: undefined,
+    contextWindow,
+    breakdown: undefined,
+    model,
+  })
+}
+
+/**
+ * Assemble one protocol context object, omitting unknown members.
+ * @param {object} parts context parts.
+ * @returns {object | null} context object or null when nothing is known.
+ */
+function buildContext(parts) {
+  const context = {}
+  if (parts.usedTokens !== undefined) context.usedTokens = parts.usedTokens
+  if (parts.pressureTokens !== undefined) context.pressureTokens = parts.pressureTokens
+  if (parts.projectedTokens !== undefined) context.projectedTokens = parts.projectedTokens
+  if (parts.contextWindow !== undefined) context.contextWindow = parts.contextWindow
+  if (parts.usedTokens !== undefined && parts.contextWindow !== undefined && parts.contextWindow > 0) {
+    context.percent = Math.min(100, Math.round((parts.usedTokens / parts.contextWindow) * 100))
+  }
+  const breakdown = parts.breakdown
+  if (
+    breakdown !== null && typeof breakdown === 'object'
+    && Number.isFinite(breakdown.systemTokens)
+    && Number.isFinite(breakdown.toolsTokens)
+    && Number.isFinite(breakdown.messageTokens)
+  ) {
+    context.breakdown = {
+      systemTokens: breakdown.systemTokens,
+      toolsTokens: breakdown.toolsTokens,
+      messageTokens: breakdown.messageTokens,
+    }
+  }
+  if (parts.model !== undefined && typeof parts.model?.provider === 'string' && typeof parts.model?.model === 'string') {
+    context.model = { provider: parts.model.provider, model: parts.model.model }
+  }
+  return Object.keys(context).length === 0 ? null : context
+}
+
 /** How long a cold Session preview/title read is reused. */
 const PREVIEW_TTL_MS = 30_000
 
@@ -98,6 +352,10 @@ export class SessionService {
     this.headerRefresh = undefined
     /** @type {Map<string, {seq: number, at: number, value: object[]}>} */
     this.deliverableCache = new Map()
+    /** @type {Map<string, object|null>} last computed context usage by session. */
+    this.contextCache = new Map()
+    /** @type {Map<string, object>} raw TokenMeter projection values by session. */
+    this.projectionValues = new Map()
   }
 
   /**
@@ -503,6 +761,7 @@ export class SessionService {
       model: this.modelOf(row, sessionId),
       lastPreview: preview.preview,
       lastRole: preview.lastRole,
+      context: this.contextCache.get(sessionId) ?? null,
       isSubagent: subagent,
       subagent,
       origin: subagent ? 'subagent' : 'session',
@@ -539,6 +798,7 @@ export class SessionService {
     }
     const transcript = await this.transcriptWindow(sessionId)
     const deliverables = await this.deliverablesOf(sessionId, transcript.events, transcript.at)
+    const context = await this.contextOf(sessionId)
     const pending = subagent === true
       ? { approvals: [], questions: [] }
       : (this.interactions?.pendingFor?.(sessionId) ?? { approvals: [], questions: [] })
@@ -564,6 +824,7 @@ export class SessionService {
       pinned: subagent === true ? false : this.store.workspaces.pinned.has(sessionId),
       archived: subagent === true ? false : this.store.workspaces.archived.has(sessionId),
       model: this.modelOf(row, sessionId),
+      context,
       turnStartedAt: turn?.startedAt ?? null,
       queue,
       pending: {
@@ -670,6 +931,202 @@ export class SessionService {
       }
     }
     return deliverables
+  }
+
+  /**
+   * Make sure one Session is known to the gateway, reading headers when needed.
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<void>} resolves once the row exists.
+   * @throws {GatewayError} 404 when the Host has no such Session.
+   */
+  async ensureKnown(sessionId) {
+    if (this.store.session(sessionId) !== undefined) return
+    try {
+      await this.refreshHeaders()
+    } catch {
+      // refreshHeaders logs its own failure; the transcript read below is the fallback probe.
+    }
+    if (this.store.session(sessionId) !== undefined) return
+    await this.transcriptWindow(sessionId)
+  }
+
+  /**
+   * Read the live context usage for one Session (§2.9).
+   *
+   * TokenMeter projections are authoritative; cold Sessions fall back to
+   * scanning the transcript for the last `request/context` route and the last
+   * assistant usage. Returns null when neither pressure nor capacity is known.
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<object|null>} protocol context object.
+   */
+  async contextOf(sessionId) {
+    await this.ensureKnown(sessionId)
+    let values
+    try {
+      const snapshot = await this.bridge.sessionProjections(sessionId, AbortSignal.timeout(6000))
+      values = snapshot?.values ?? snapshot ?? undefined
+    } catch (error) {
+      const code = typeof error?.code === 'string' ? error.code : ''
+      if (code !== 'session/not-found' && code !== 'not_found') {
+        this.log('warn', `[dsh-remote] context projections for "${sessionId}" failed: ${String(error)}`)
+      }
+      values = undefined
+    }
+    if (values !== undefined && values !== null) {
+      this.projectionValues.set(sessionId, { ...(this.projectionValues.get(sessionId) ?? {}), ...values })
+    }
+    const direct = contextFromProjectionValues(values)
+    if (direct !== null) {
+      this.contextCache.set(sessionId, direct)
+      return direct
+    }
+    let events = this.store.transcript(sessionId).events
+    try {
+      const transcript = await this.transcriptWindow(sessionId)
+      events = transcript.events
+    } catch {
+      // Warm/cold transcript read failures keep the cached window as the source.
+    }
+    const context = contextFromEvents(events, this.modelOf(this.store.session(sessionId), sessionId))
+    this.contextCache.set(sessionId, context)
+    return context
+  }
+
+  /**
+   * Merge one TokenMeter projection change and refresh the cached context.
+   * @param {string} sessionId Session identity.
+   * @param {string} key projection key.
+   * @param {unknown} value projection value.
+   * @returns {void}
+   */
+  updateProjectionContext(sessionId, key, value) {
+    const values = { ...(this.projectionValues.get(sessionId) ?? {}) }
+    values[key] = value
+    this.projectionValues.set(sessionId, values)
+    const context = contextFromProjectionValues(values)
+    if (context !== null) this.contextCache.set(sessionId, context)
+  }
+
+  /**
+   * Read the composer catalog for one Session (§2.10).
+   *
+   * Live Sessions list the Host command registry (localized first-party items,
+   * plugin commands grouped last); cold Sessions get the static first-party
+   * fallback so opening the composer never wakes an Agent. Skills are always
+   * read through `sessionSkillCatalog` (cold-safe).
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<{sessionId: string, commands: object[], skills: object[]}>} catalog.
+   */
+  async composerCatalog(sessionId) {
+    await this.ensureKnown(sessionId)
+    const agent = typeof this.bridge.liveAgent === 'function' ? this.bridge.liveAgent(sessionId) : undefined
+    /** @type {object[]} */
+    const commands = []
+    if (agent !== undefined && typeof this.bridge.has === 'function' && this.bridge.has('commands')) {
+      let descriptors = []
+      try {
+        descriptors = this.bridge.commandsList(agent)
+      } catch (error) {
+        this.log('warn', `[dsh-remote] command list for "${sessionId}" failed: ${String(error)}`)
+        descriptors = []
+      }
+      for (const descriptor of Array.isArray(descriptors) ? descriptors : []) {
+        const item = commandItemOf(descriptor)
+        if (item !== undefined) commands.push(item)
+      }
+    }
+    if (commands.length === 0) commands.push(...staticFirstPartyCommands())
+    commands.sort((left, right) => {
+      if (left.group !== right.group) return left.group === 'command' ? -1 : 1
+      if (left.group === 'plugin') {
+        // Plugin rows group by owning plugin label, then command title.
+        const byPlugin = String(left.plugin ?? '').localeCompare(String(right.plugin ?? ''), 'zh')
+        if (byPlugin !== 0) return byPlugin
+        return String(left.title ?? left.name).localeCompare(String(right.title ?? right.name), 'zh')
+      }
+      // Match the desktop composer order: compact → goal → plan → feedback,
+      // then any other first-party rows.
+      const leftIndex = commandOrderKey(left)
+      const rightIndex = commandOrderKey(right)
+      if (leftIndex !== rightIndex) return leftIndex - rightIndex
+      return String(left.title ?? left.name).localeCompare(String(right.title ?? right.name), 'zh')
+    })
+    return { sessionId, commands, skills: await this.skillsOf(sessionId) }
+  }
+
+  /**
+   * Read the skill catalog for one Session (cold-safe, empty when unavailable).
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<object[]>} protocol skill items.
+   */
+  async skillsOf(sessionId) {
+    if (typeof this.bridge.has !== 'function' || this.bridge.has('sessionSkillCatalog') !== true) return []
+    try {
+      const skills = await this.bridge.skillCatalog(sessionId, AbortSignal.timeout(8000))
+      return skills.map((skill) => ({
+        name: String(skill?.name ?? ''),
+        title: String(skill?.name ?? ''),
+        description: typeof skill?.description === 'string' ? skill.description : '',
+        modelInvocable: skill?.modelInvocable === true,
+      })).filter((skill) => skill.name !== '')
+    } catch (error) {
+      this.log('warn', `[dsh-remote] skill catalog for "${sessionId}" failed: ${String(error)}`)
+      return []
+    }
+  }
+
+  /**
+   * Execute one slash-command line on behalf of the phone (§2.11).
+   *
+   * Validation happens synchronously; the execution is fire-and-forget because
+   * a compaction can outlive the HTTP request. Results reach the phone through
+   * `command/run` and `command/done` transcript notices.
+   * @param {string} sessionId Session identity.
+   * @param {unknown} line complete slash-command line.
+   * @returns {Promise<{ok: boolean, code?: string, accepted?: boolean}>} admission result.
+   */
+  async executeCommandLine(sessionId, line) {
+    const text = typeof line === 'string' ? line : ''
+    const match = /^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/u.exec(text)
+    if (match === null) return { ok: false, code: 'unknown_command' }
+    const name = match[1]
+    await this.ensureKnown(sessionId)
+    // The gateway guard runs before routing; re-check after the header backfill
+    // in case the row was cold and only became known through ensureKnown().
+    if (this.store.session(sessionId)?.origin === 'subagent') {
+      throw new GatewayError(409, 'subagent_read_only', '子代理会话只能查看')
+    }
+    let agent = typeof this.bridge.liveAgent === 'function' ? this.bridge.liveAgent(sessionId) : undefined
+    if (agent === undefined) {
+      let found
+      try {
+        found = await this.bridge.resolveAgent(sessionId)
+      } catch (error) {
+        throw new GatewayError(503, 'unavailable', `session could not be awakened: ${String(error?.message ?? error)}`)
+      }
+      if (found === null || typeof found !== 'object' || found.agent === undefined || found.error !== undefined) {
+        throw new GatewayError(503, 'unavailable', 'session could not be awakened')
+      }
+      agent = found.agent
+    }
+    if (typeof this.bridge.has !== 'function' || this.bridge.has('commands') !== true) {
+      return { ok: false, code: 'unknown_command' }
+    }
+    let definition
+    try {
+      definition = this.bridge.commandFind(agent, name)
+    } catch (error) {
+      this.log('warn', `[dsh-remote] command lookup for "${name}" failed: ${String(error)}`)
+      definition = undefined
+    }
+    if (definition === undefined || isHiddenCommand(definition)) return { ok: false, code: 'unknown_command' }
+    const controller = new AbortController()
+    void Promise.resolve()
+      .then(() => this.bridge.executeCommand(agent, text, controller.signal))
+      .catch((error) => {
+        this.log('warn', `[dsh-remote] command "${name}" execution failed: ${String(error)}`)
+      })
+    return { ok: true, accepted: true }
   }
 
   /**

@@ -60,6 +60,24 @@ export function fmtBytes(bytes) {
   return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
+/**
+ * 紧凑 token 数（上下文面板用）：1.2k / 12k / 1.1M。
+ * @param {number} value token 数
+ * @returns {string} 文案
+ */
+export function fmtTokens(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number) || number < 0) return '—'
+  if (number < 1000) return String(Math.round(number))
+  const scaled = (divisor, unit) => {
+    const amount = number / divisor
+    const text = amount >= 100 ? String(Math.round(amount)) : amount.toFixed(1).replace(/\.0$/, '')
+    return `${text}${unit}`
+  }
+  if (number < 1000 * 1000) return scaled(1000, 'k')
+  return scaled(1000 * 1000, 'M')
+}
+
 /** @param {number} ms 毫秒 @returns {string} 时长文案 */
 export function fmtDuration(ms) {
   const value = Number(ms)

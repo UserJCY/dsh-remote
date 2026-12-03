@@ -36,6 +36,10 @@
 node tools/asar-extract.mjs list "dsh-api-session-controller/"
 # 抽取一个文件到临时目录后读
 node tools/asar-extract.mjs read "node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js" "$env:TEMP\dsh-asar\session-controller.js"
+# 直接打印一个包内文件到 stdout（包名 + 包内相对路径）
+node tools/asar-read.mjs dsh-commands lib/typert.host.js
+# 在所有客户端 bundle（lib/client.js）里搜字段/文案，用于对齐桌面 UI 行为
+node tools/scan-asar.mjs "contextPressure" "上下文已用"
 ```
 - asar 相对路径前缀：`node_modules/@deepseek-ai/<pkg>/...`
 - `lib/*.js` 是构建产物（可读）；`lib/types/**/*.d.ts` 是类型；`typert.host.js` 里有 `@Remote` 声明与事件 map
@@ -53,11 +57,21 @@ Invoke-RestMethod http://127.0.0.1:8765/api/v1/server -Headers @{ Authorization 
 curl.exe -N "http://127.0.0.1:8765/api/v1/events?token=$tok"
 # Host 自检脚本（host-gateway 维护）
 node tools/host-selftest.mjs
-# Mock 网关（mobile-ui 维护，8787）
+# Mock 网关（mobile-ui 维护，默认 8787，可 --port= ）
 node tools/mock-gateway.mjs
+# 无头 Chrome 验收移动端（mock 或真实网关；带截图与控制台错误断言）
+node tools/cdp-probe.mjs "http://127.0.0.1:8787/m/?token=mock-token" --wait=4000 --out=docs/preview/probe.png
+# 新功能专项（mock）：上下文圆环+面板 / 指令技能选择器 / 降级
+node tools/cdp-probe.mjs "http://127.0.0.1:8787/m/?token=mock-token#/session/s_1" --context-test
+node tools/cdp-probe.mjs "http://127.0.0.1:8787/m/?token=mock-token#/session/s_1" --composer-test
+node tools/cdp-probe.mjs "http://127.0.0.1:8787/m/?token=mock-token#/session/s_6" --composer-degrade-test
 # 语法检查
 node --check plugin/index.js
 ```
+
+> 真实网关的移动端冒烟：从 `~/.dsh/dsh-remote/state.json` 取 `token`，直接打开
+> `http://127.0.0.1:8765/m/?token=<token>#/session/<id>`（`cdp-probe` 可加 `--click` 检查弹层）。
+> 实时能力：`GET /api/v1/sessions/<id>/context`、`/composer`；`POST /sessions/<id>/commands {"line":"/compact"}`（异步 202，结果进转录）。
 
 ### 插件状态检查
 - `cordis_inspect_query`（host/Config，`listConfigs` 不带 input）分页找 `dsh-remote` 行，确认状态。

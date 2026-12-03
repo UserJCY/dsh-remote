@@ -74,6 +74,9 @@ const AUTO_APPROVAL_MS = FAST ? 3000 : 12000
 const AUTO_QUESTION_MS = FAST ? 3000 : 12000
 const MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 const MAX_MESSAGE_CHARS = 100000
+
+/** 测试可切换的能力开关（POST /api/v1/mock/features）。 */
+const MOCK_FEATURES = { context: true, composer: true }
 const PROTOCOL_VERSION = 1
 const PLUGIN_VERSION = '1.0.0-mock'
 const HOST_NAME = 'MOCK-PC'
@@ -693,6 +696,7 @@ function createSession(input) {
     model: input.model ?? { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
     lastPreview: input.lastPreview ?? null,
     lastRole: input.lastRole ?? 'assistant',
+    context: input.context ?? null,
     revision: 1,
     lastSeq: 0,
     items: [],
@@ -718,7 +722,7 @@ function createSession(input) {
 function addHistoryItem(session, role, at, blocks, extra = {}) {
   const seq = ++session.lastSeq
   const item = {
-    id: `m_${session.id}_${seq}`,
+    id: extra.id ?? `m_${session.id}_${seq}`,
     seq,
     role,
     at,
@@ -758,6 +762,7 @@ function sessionSummary(session) {
     parentSessionId: session.parentSessionId,
     origin: session.origin,
     readOnly: session.readOnly,
+    context: session.context ?? null,
   }
 }
 
@@ -1132,6 +1137,16 @@ const s1 = createSession({
   lastPreview: 'SSE 心跳已经加上，接下来处理断线重连…',
   lastRole: 'assistant',
 })
+// s_1 带上下文用量（演示顶栏圆环与面板，compact 后会回落）。
+s1.context = {
+  usedTokens: 24000,
+  pressureTokens: 23000,
+  projectedTokens: 24000,
+  contextWindow: 200000,
+  percent: 12,
+  breakdown: { systemTokens: 2800, toolsTokens: 3200, messageTokens: 18000 },
+  model: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+}
 const s2 = createSession({
   id: 's_2',
   title: 'Android 外壳构建',
@@ -1987,6 +2002,83 @@ const MODEL_CATALOG = {
 }
 
 // ---------------------------------------------------------------------------
+// 指令 / 技能目录（PROTOCOL §2.10）
+// ---------------------------------------------------------------------------
+
+const COMPOSER_CATALOG = {
+  commands: [
+    { name: 'compact', title: '压缩上下文', description: '压缩较早的对话，释放上下文空间', hint: null, needsInput: false, attachments: false, group: 'command', plugin: null },
+    { name: 'goal', title: '目标', description: '设置或查看长期任务的目标', hint: '<目标描述>', needsInput: true, attachments: false, group: 'command', plugin: null },
+    { name: 'deploy', title: 'deploy', description: 'Run deployment', hint: '<env>', needsInput: true, attachments: false, group: 'plugin', plugin: '部署插件' },
+    { name: 'release', title: 'release', description: '打包并发布新版本', hint: '<版本号>', needsInput: true, attachments: false, group: 'plugin', plugin: '发布插件' },
+  ],
+  skills: [
+    { name: 'office-xlsx', title: 'office-xlsx', description: '创建/读取 Excel 表格', modelInvocable: true },
+    { name: 'office-docx', title: 'office-docx', description: '创建/编辑 Word 文档', modelInvocable: true },
+  ],
+}
+
+let commandSeq = 0
+
+/**
+ * 模拟上下文用量变化（compact 后回落）。
+ * @param {Session} session 会话
+ * @param {(current: Record<string, any>) => Record<string, any>} updater 更新函数
+ * @returns {void}
+ */
+function updateSessionContext(session, updater) {
+  const current = session.context
+  if (current === null || typeof current !== 'object') return
+  const next = { ...current, ...updater(current) }
+  const windowSize = Number(next.contextWindow)
+  const used = Number(next.projectedTokens ?? next.pressureTokens ?? next.usedTokens)
+  if (Number.isFinite(windowSize) && windowSize > 0 && Number.isFinite(used)) {
+    next.percent = Math.max(0, Math.min(100, Math.round((used / windowSize) * 100)))
+  }
+  const breakdown = next.breakdown !== null && typeof next.breakdown === 'object' ? next.breakdown : null
+  const systemTokens = Number(breakdown?.systemTokens) || 0
+  const toolsTokens = Number(breakdown?.toolsTokens) || 0
+  if (breakdown !== null && Number.isFinite(used)) {
+    next.breakdown = {
+      systemTokens,
+      toolsTokens,
+      messageTokens: Math.max(0, Math.round(used) - systemTokens - toolsTokens),
+    }
+  }
+  session.context = next
+}
+
+/**
+ * 执行一条 mock 斜杠指令：先落一条系统 notice，再异步更新结果。
+ * @param {Session} session 会话
+ * @param {Record<string, any>} command 指令定义
+ * @returns {void}
+ */
+function runMockCommand(session, command) {
+  const commandId = `cmd_${session.id}_${++commandSeq}`
+  const item = appendItem(session, 'system', [{ type: 'notice', level: 'info', text: `/${command.name} 执行中…` }], { id: commandId })
+  const finish = () => {
+    if (command.name === 'compact') {
+      const historyCount = session.items.filter((entry) => entry.role === 'user').length
+      const compacted = Math.max(1, historyCount - 2)
+      updateSessionContext(session, (current) => {
+        const currentUsed = Number(current.projectedTokens ?? current.pressureTokens ?? current.usedTokens) || 0
+        const nextUsed = Math.max(6000, Math.round(currentUsed * 0.45))
+        return { usedTokens: nextUsed, projectedTokens: nextUsed, pressureTokens: nextUsed }
+      })
+      pushSession(session)
+      updateItem(session, item, {
+        blocks: [{ type: 'notice', level: 'info', text: `/compact 已完成：Compacted ${compacted} history items…` }],
+      })
+    } else {
+      updateItem(session, item, { blocks: [{ type: 'notice', level: 'info', text: `/${command.name} 已完成` }] })
+    }
+  }
+  const timer = setTimeout(finish, 900)
+  timer.unref?.()
+}
+
+// ---------------------------------------------------------------------------
 // API 路由
 // ---------------------------------------------------------------------------
 
@@ -2049,6 +2141,14 @@ async function handleApi(req, res, url) {
     return
   }
 
+  if (route === '/mock/features' && req.method === 'POST') {
+    const body = await readJson(req, 8 * 1024)
+    if (typeof body.context === 'boolean') MOCK_FEATURES.context = body.context
+    if (typeof body.composer === 'boolean') MOCK_FEATURES.composer = body.composer
+    sendJson(res, 200, { ok: true, features: { ...MOCK_FEATURES } })
+    return
+  }
+
   if (route === '/server' && req.method === 'GET') {
     sendJson(res, 200, {
       name: 'DSH 远程',
@@ -2067,6 +2167,8 @@ async function handleApi(req, res, url) {
         modelSwitch: true,
         createSession: true,
         search: false,
+        context: MOCK_FEATURES.context,
+        composer: MOCK_FEATURES.composer,
       },
       limits: { maxUploadBytes: MAX_UPLOAD_BYTES, maxMessageChars: MAX_MESSAGE_CHARS },
       defaults: { ...MODEL_CATALOG.default },
@@ -2111,6 +2213,57 @@ async function handleApi(req, res, url) {
 
   if (route === '/models' && req.method === 'GET') {
     sendJson(res, 200, MODEL_CATALOG)
+    return
+  }
+
+  const sessionContextMatch = route.match(/^\/sessions\/([^/]+)\/context$/)
+  if (sessionContextMatch !== null && req.method === 'GET') {
+    const session = sessionById(sessionContextMatch[1])
+    if (session === undefined) {
+      sendError(res, 404, 'not_found', 'session not found')
+      return
+    }
+    sendJson(res, 200, { context: session.context ?? null })
+    return
+  }
+
+  const sessionComposerMatch = route.match(/^\/sessions\/([^/]+)\/composer$/)
+  if (sessionComposerMatch !== null && req.method === 'GET') {
+    const session = sessionById(sessionComposerMatch[1])
+    if (session === undefined) {
+      sendError(res, 404, 'not_found', 'session not found')
+      return
+    }
+    // s_6 模拟 Host 指令服务不可用：客户端应静默隐藏入口。
+    if (session.id === 's_6') {
+      sendError(res, 500, 'internal_error', 'composer catalog unavailable')
+      return
+    }
+    sendJson(res, 200, { sessionId: session.id, ...COMPOSER_CATALOG })
+    return
+  }
+
+  const sessionCommandsMatch = route.match(/^\/sessions\/([^/]+)\/commands$/)
+  if (sessionCommandsMatch !== null && req.method === 'POST') {
+    const session = sessionById(sessionCommandsMatch[1])
+    if (session === undefined) {
+      sendError(res, 404, 'not_found', 'session not found')
+      return
+    }
+    if (session.readOnly === true) {
+      sendError(res, 409, 'subagent_read_only', 'subagent session is read-only')
+      return
+    }
+    const body = await readJson(req, 8 * 1024)
+    const line = typeof body.line === 'string' ? body.line.trim() : ''
+    const name = line.startsWith('/') ? line.slice(1).trim().split(/\s+/)[0] : ''
+    const command = name === '' ? undefined : COMPOSER_CATALOG.commands.find((entry) => entry.name === name)
+    if (line.startsWith('/') === false || command === undefined) {
+      sendJson(res, 200, { ok: false, code: 'unknown_command' })
+      return
+    }
+    runMockCommand(session, command)
+    sendJson(res, 202, { ok: true, accepted: true })
     return
   }
 

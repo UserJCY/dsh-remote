@@ -19,6 +19,8 @@
 
 - 所有工作区的会话列表，按工作区分组；运行中/等待处理状态一眼可见
 - 实时对话：流式输出、Markdown 表格、LaTeX 公式、代码高亮
+- 聊天页顶部实时显示上下文用量（小圆环 + 百分比，点开看系统提示词/工具/对话的大致构成）
+- 输入框上方的「指令与技能」入口：压缩上下文、目标/计划/反馈等斜杠指令，以及当前会话可用的技能，点选即插入或执行
 - 发送文本、相册多选照片、拍照、任意文件
 - DSH 生成的文件、聊天中提到的工作区文件可直接下载到手机
 - 会话运行中发送消息时可选「排队」或「打断」
@@ -43,19 +45,21 @@
 
 ### 2. 手机 App
 
-现成安装包：`dist/dsh-remote-1.0.0-debug.apk`（SHA256 见 `dist/SHA256SUMS.txt`）。
+现成安装包：`dist/dsh-remote-1.1.0-debug.apk`（SHA256 见 `dist/SHA256SUMS.txt`；`dist/dsh-remote-1.0.0-debug.apk` 保留用于回滚）。
+
+> 手机的界面是运行时从电脑网关加载的（`/m/`），所以插件更新后手机端功能自动更新，**不需要重装 App**；只有原生能力变化时才需要重新安装 APK。
 
 USB 连接：
 
 ```powershell
-adb install -r dist\dsh-remote-1.0.0-debug.apk
+adb install -r dist\dsh-remote-1.1.0-debug.apk
 ```
 
 无线调试（无需插线，手机与电脑同一 Wi-Fi）：
 
 ```powershell
 adb connect <手机IP>:5555          # 或在手机「无线调试」里看端口；失联时可用 adb mdns services 重新发现
-adb -s <手机IP>:5555 install -r dist\dsh-remote-1.0.0-debug.apk
+adb -s <手机IP>:5555 install -r dist\dsh-remote-1.1.0-debug.apk
 ```
 
 从源码构建：
@@ -115,9 +119,19 @@ cd D:\Programs\dsh-remote\Android
 
 ```powershell
 node tools/asar-extract.mjs list "dsh-hmr/"          # 查运行版 DSH 包
-node tools/mock-gateway.mjs                          # 协议 mock 网关（8788，前端开发用）
+node tools/asar-read.mjs dsh-commands lib/typert.host.js   # 抽一个运行版文件看契约
+node tools/scan-asar.mjs "contextPressure"                 # 在运行版客户端 bundle 里搜字段/文案
+node tools/mock-gateway.mjs                          # 协议 mock 网关（默认 8787，前端开发用）
 node tools/host-selftest.mjs                         # 网关自检（host-gateway 维护）
+node tools/cdp-probe.mjs                             # 无头 Chrome 验收移动端 UI（--context-test / --composer-test）
 ```
+
+## 更新记录
+
+| 版本 | 内容 |
+|---|---|
+| 0.2.0 / App 1.1 | 聊天页顶部实时上下文用量（小圆环 + 百分比，点开看构成）；输入框上方新增「指令与技能」入口（压缩上下文、目标、计划、反馈、插件指令与技能）；斜杠指令结果以系统提示行出现在对话里；协议新增 §2.9–2.11 |
+| 0.1.0 / App 1.0 | 首个可用版本：会话列表与实时对话、Markdown/LaTeX 渲染、附件与文件、审批/问答、断线重连、后台通知、扫码配对与局域网发现、桌面「手机访问」面板 |
 
 ## 目录
 

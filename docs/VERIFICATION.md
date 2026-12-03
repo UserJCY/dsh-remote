@@ -186,9 +186,9 @@
 
 | 项 | 结果 |
 |---|---|
-| `node tools/host-selftest.mjs --offline` | **21/21** 全绿 |
-| `node tools/host-selftest.mjs`（集成非写） | **19/19** 全绿 |
-| `node tools/host-selftest.mjs --write`（host-gateway 侧） | **25/25** 全绿 |
+| `node tools/host-selftest.mjs --offline` | **33/33** 全绿（0.2.0 build） |
+| `node tools/host-selftest.mjs`（集成非写） | **34/34** 全绿（0.2.0 build，含 §2.9–2.11 三条新路由真实执行） |
+| `node tools/host-selftest.mjs --write`（host-gateway 侧） | **40/40** 全绿 |
 | SSE 顺序（`tools/sse-trace.mjs`） | `turn started → append:user(rev2) → append:assistant streaming(rev3) → update(rev4) → turn ended`，revision 单调 |
 | 设备注册防污染 | 浏览器/无头预览不再登记；仅真机 deviceId 可入表；上限 20 / 30 天 TTL |
 | 上传暂存老化 | 7 天 TTL + 上限 500，prune 同步删字节文件 |
@@ -200,4 +200,42 @@
 - WebView 调试：`adb forward tcp:9223 localabstract:webview_devtools_remote_<pid>`，配合 `tools/cdp-attach.mjs` 检查 DOM/执行 JS/截图。
 - Web UI 页面验证：`tools/cdp-probe.mjs`（桌面 Chrome 390px 无头截图）。
 - 顶部注意：无头模拟器对 WebView 截图是空白（GPU 合成限制），但 DOM/事件/通知/文件均可验证；视觉验收留给真机。
+
+---
+
+## 上下文用量 + 指令/技能选择器（0.2.0 / App 1.1，2026-12-03）
+
+### Host 契约（PROTOCOL §2.9–2.11）
+| 项 | 结果 | 证据 |
+|---|---|---|
+| `GET /api/v1/sessions/{id}/context` | ✅ | 真实网关返回 `{usedTokens:14999, pressureTokens:14965, projectedTokens:14999, contextWindow:1000000, percent:1, breakdown:{systemTokens:2103, toolsTokens:10117, messageTokens:2699}}`；未知会话 404 信封 |
+| `GET /api/v1/sessions/{id}/composer` | ✅ | 冷会话可读（不唤醒 Agent）：`指令` compact(压缩上下文)/goal(目标)/plan(计划)/feedback(反馈) + `插件` FastFollow·电脑操作(/computer-use) + 12 个技能；顺序与桌面一致 |
+| `POST /api/v1/sessions/{id}/commands` | ✅ | `/compact` → 202 `{ok:true,accepted:true}`；转录出现 `cmd_*` 折叠 notice「/compact 已完成：Compacted 19 history items (~2665 tokens).」+「上下文已压缩：…」；context 14999→13274（messageTokens 2699→974），会话回 idle；`/nope`、无斜杠 → 200 `{ok:false,code:"unknown_command"}` |
+| `context` 内嵌详情 / SSE `session` 帧 | ✅ | 集成自检实际 watch 到 `session.context` 为 object；投影变化（contextPressure/contextBreakdown/tokenUsage）触发节流 `session` 帧 |
+| 隐藏命令过滤 / 只读子代理 | ✅ | permission/export/model 不在目录；`POST /commands` 对 `origin:'subagent'` 返回 409 `subagent_read_only`（离线断言） |
+| Host 自检 | ✅ | 离线 33/33、集成 34/34（3 条新路由真实执行）、`--write` 40/40 |
+
+### 手机 Web UI（真实网关，桌面无头 Chrome 390px）
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 顶部上下文圆环 | ✅ | `session-8249f90e…` 顶栏 `1%`；无头截图 `docs/preview/real-context-sheet.png` |
+| 上下文面板 | ✅ | 「上下文用量 / 上下文已用 1% / ~13.3k / 1M」+ 三段条 + 系统提示词 ~2.1k / 工具 ~10.1k / 对话 ~974 + 「估算值」 |
+| 指令与技能入口 | ✅ | 2×2 网格图标叠在 ＋ 上方；点开 `指令`（压缩上下文 ▶ / 目标 ＋ / 计划 ＋ / 反馈 ＋）→ `插件`（FastFollow · 电脑操作 ＋）→ `技能`（12 项，可滚动）；截图 `docs/preview/real-composer-picker.png` |
+| 指令结果展示 | ✅ | 真实 `/compact` 产生的 system notice（`系统 /compact 已完成…`）与「上下文已压缩…」正常渲染于对话流 |
+| mock 全流程（执行/实时/降级） | ✅ | `--context-test`（12%→5% 实时刷新）、`--composer-test`（▶/＋ 语义、草稿保留、技能插入 `/office-xlsx `、执行 compact 的 toast+notice+context 更新、console 0 error）、`--composer-degrade-test`（feature off / fetch 500 时入口静默隐藏） |
+| 旧功能回归 | ✅ | `--subagent-test`（只读页无圆环/入口）、`--preview-test`、`--anchor-test`、`--touch-scroll` 全过；真实普通会话 LAYOUT/touch/composer 正常 |
+
+### APK
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 2 / versionName 1.1`（applicationId、minSdk 26、targetSdk 36 未变） |
+| 构建 | `gradlew assembleDebug` BUILD SUCCESSFUL；`dist/dsh-remote-1.1.0-debug.apk` 13,388,489 B，SHA256 `52D53D4E25E46097FA709915D79C5830252E4BBA73A2031DDDCB864DE36B0C60` |
+| 单测 | `gradlew testDebugUnitTest` 35/35 通过 |
+| 说明 | 手机 UI 运行时由网关 `/m/` 提供，本次无原生功能改动；旧包 `dist/dsh-remote-1.0.0-debug.apk` 保留回滚 |
+
+### 未验证 / 已知
+- 本轮 `adb devices` 为空（手机未连接），未做真机安装与真机视觉验收；真实设备上的 WebView 圆环/弹层建议装机后扫一眼。
+- 真实会话的 `POST /commands` 只在 scratch 测试会话（`session-8249f90e…`，dsh-session-messenger E2E peer）上执行过 `/compact`，未触碰用户会话。
+- 插件分组当前只有 `computer-use`（FastFollow，无 `definitionId`，运行时注册）；将来其它插件注册命令会自动进入「插件」分组。
+
 

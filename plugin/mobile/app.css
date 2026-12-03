@@ -200,6 +200,52 @@ a:active {
   font-size: 16px;
 }
 
+/* 上下文用量小圆环（顶栏 ⋯ 之前）。 */
+.ctx-meter-slot {
+  display: contents;
+}
+
+.ctx-meter {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.ctx-meter:active {
+  background: var(--surface-2);
+}
+
+.ctx-meter .ctx-ring-track {
+  opacity: 0.22;
+}
+
+.ctx-meter .ctx-ring-fill {
+  transition: stroke-dashoffset 0.25s ease;
+}
+
+.ctx-percent {
+  min-width: 26px;
+  font-size: 11.5px;
+  line-height: 1;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-meter.is-warn {
+  color: var(--warn);
+}
+
+.ctx-meter.is-danger {
+  color: var(--danger);
+}
+
 .back-btn {
   margin-left: -8px;
   font-size: 20px;
@@ -1797,6 +1843,34 @@ a:active {
   border-color: var(--border-strong);
 }
 
+/* 输入区左侧窄列：指令与技能按钮叠在附件按钮上方。 */
+.composer-side {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  align-self: stretch;
+  gap: 1px;
+}
+
+.composer-side .attach-btn {
+  width: 36px;
+  height: 32px;
+  font-size: 20px;
+}
+
+.composer-tools-btn {
+  width: 36px;
+  height: 24px;
+  font-size: 15px;
+  color: var(--muted);
+}
+
+.composer-tools-btn[hidden] {
+  display: none;
+}
+
 .attach-btn {
   width: 38px;
   height: 38px;
@@ -1873,10 +1947,13 @@ a:active {
   display: flex;
   flex-direction: column;
   align-items: center;
+  width: max-content;
+  max-width: 88vw;
 }
 
 .toast {
-  max-width: 82%;
+  width: max-content;
+  max-width: 88vw;
   padding: 9px 14px;
   border-radius: 10px;
   background: rgba(28, 34, 44, 0.96);
@@ -1884,6 +1961,8 @@ a:active {
   font-size: 13px;
   line-height: 1.5;
   text-align: center;
+  white-space: normal;
+  overflow-wrap: break-word;
   box-shadow: var(--shadow);
   animation: fade 0.15s ease;
 }
@@ -1990,6 +2069,234 @@ a:active {
 
 .sheet-body {
   font-size: 14px;
+}
+
+/* 上下文用量面板。 */
+.ctx-sheet-body {
+  padding: 2px 2px 6px;
+}
+
+.ctx-headline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ctx-headline-label {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.ctx-headline-percent {
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-figures {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-bar {
+  display: flex;
+  height: 8px;
+  margin-top: 14px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--surface-2);
+}
+
+.ctx-bar-seg {
+  display: block;
+  height: 100%;
+}
+
+.ctx-bar-seg.is-system {
+  background: var(--muted-2);
+}
+
+.ctx-bar-seg.is-tools {
+  background: var(--accent);
+}
+
+.ctx-bar-seg.is-messages {
+  background: var(--success);
+}
+
+.ctx-rows {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ctx-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.ctx-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted-2);
+}
+
+.ctx-dot.is-tools {
+  background: var(--accent);
+}
+
+.ctx-dot.is-messages {
+  background: var(--success);
+}
+
+.ctx-row-label {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.ctx-row-value {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-note {
+  margin-top: 14px;
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.ctx-empty {
+  padding: 26px 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted-2);
+}
+
+/* 指令与技能弹层。 */
+.tools-sheet-panel .sheet-body {
+  max-height: min(56vh, 480px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 0 10px 6px;
+}
+
+.tools-section {
+  margin-top: 6px;
+}
+
+.tools-section:first-child {
+  margin-top: 0;
+}
+
+.tools-section-title {
+  padding: 6px 4px 2px;
+  font-size: 12px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.tools-subtitle {
+  padding: 3px 4px 1px;
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.tool-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+}
+
+.tool-row:active {
+  background: var(--surface-2);
+}
+
+.tool-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tool-row-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: var(--text-strong);
+}
+
+.tool-row-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.tool-row-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.tool-row-hint {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted-2);
+}
+
+.tool-row-plus {
+  flex: none;
+  font-size: 16px;
+  color: var(--muted-2);
+}
+
+.tool-row-plus.is-run {
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.tools-skeleton {
+  padding: 6px 0;
+}
+
+.tools-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.tools-error-text {
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.tools-empty {
+  padding: 28px 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted-2);
 }
 
 .sheet-field {

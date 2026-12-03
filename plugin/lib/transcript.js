@@ -422,6 +422,8 @@ export function foldTranscript(events, options) {
   const items = []
   /** @type {Map<string, object>} */
   const itemById = new Map()
+  /** @type {Map<string, string>} slash-command names by commandId (run → done pairing). */
+  const commands = new Map()
   const deliverables = []
   let title
   let model
@@ -616,6 +618,43 @@ export function foldTranscript(events, options) {
           status: 'complete',
           blocks: [{ type: 'notice', level: 'warn', text: '模型请求失败，正在重试' }],
           meta: {},
+        })
+        break
+      }
+      case 'command/run': {
+        const commandId = String(data?.commandId ?? '')
+        if (commandId === '') break
+        const name = String(data?.name ?? 'command')
+        commands.set(commandId, name)
+        pushItem({
+          id: `cmd_${commandId}`,
+          seq: event.seq,
+          role: 'system',
+          at: event.time,
+          status: 'running',
+          blocks: [{ type: 'notice', level: 'info', text: `/${name} 执行中…` }],
+          meta: { commandId },
+        })
+        break
+      }
+      case 'command/done': {
+        const commandId = String(data?.commandId ?? '')
+        if (commandId === '') break
+        const name = commands.get(commandId) ?? String(data?.name ?? 'command')
+        const kind = String(data?.kind ?? 'success')
+        const text = truncateText(stripMarkdown(String(data?.text ?? '')).trim(), 400)
+        const notice = kind === 'error'
+          ? `/${name} 失败：${text === '' ? '执行失败' : text}`
+          : text === ''
+            ? `/${name} 已完成`
+            : `/${name} 已完成：${text}`
+        pushItem({
+          id: `cmd_${commandId}`,
+          role: 'system',
+          at: event.time,
+          status: kind === 'error' ? 'error' : 'complete',
+          blocks: [{ type: 'notice', level: kind === 'error' ? 'error' : 'info', text: notice }],
+          meta: { commandId },
         })
         break
       }

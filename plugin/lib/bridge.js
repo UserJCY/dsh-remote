@@ -32,6 +32,8 @@ export const OPTIONAL_SERVICES = Object.freeze([
   'llm',
   'webServer',
   'sandboxPolicy',
+  'commands',
+  'sessionSkillCatalog',
 ])
 
 /** Core services the gateway cannot serve sessions without. */
@@ -189,6 +191,10 @@ export class DshBridge {
       deliverables: sessions,
       modelSwitch: sessions,
       createSession: sessions,
+      // Context usage reads TokenMeter projections or scans the transcript.
+      context: sessions,
+      // The composer needs the Host command registry (skills are independent).
+      composer: sessions && this.has('commands'),
       search: false,
     }
   }
@@ -690,5 +696,59 @@ export class DshBridge {
     } catch {
       return undefined
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Composer: Host slash commands and the per-session skill catalog
+  // ---------------------------------------------------------------------------
+
+  /**
+   * List the effective immutable command descriptors for one live agent.
+   * @param {object} agent live Agent.
+   * @returns {object[]} descriptors (`{definitionId?, name, description, input?}`).
+   */
+  commandsList(agent) {
+    const commands = this.require('commands')
+    const list = commands.list(agent)
+    return Array.isArray(list) ? list : []
+  }
+
+  /**
+   * Resolve one effective command definition (containing the handler).
+   * @param {object} agent live Agent.
+   * @param {string} name command name without the slash.
+   * @returns {object | undefined} definition.
+   */
+  commandFind(agent, name) {
+    const commands = this.require('commands')
+    return commands.find(agent, name)
+  }
+
+  /**
+   * Execute one complete slash-command line on behalf of a phone request.
+   *
+   * The Host appends `command/run` before invoking the handler and
+   * `command/done` after settlement, so the gateway never awaits it in the HTTP
+   * response (a compaction can take minutes).
+   * @param {object} agent live Agent.
+   * @param {string} line complete slash-command line.
+   * @param {AbortSignal} signal cancellation owned by the caller.
+   * @returns {Promise<object | undefined>} settled execution or undefined for an unresolved line.
+   */
+  async executeCommand(agent, line, signal) {
+    const commands = this.require('commands')
+    return await commands.execute(agent, line, [], signal)
+  }
+
+  /**
+   * List the skills available in one session's composition (cold-safe).
+   * @param {string} sessionId Session identity.
+   * @param {AbortSignal} [signal] cancellation.
+   * @returns {Promise<object[]>} skill entries.
+   */
+  async skillCatalog(sessionId, signal) {
+    const catalog = this.require('sessionSkillCatalog')
+    const result = await catalog.list({ sessionId }, signal)
+    return Array.isArray(result?.skills) ? result.skills : []
   }
 }

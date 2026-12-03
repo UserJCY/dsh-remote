@@ -50,13 +50,15 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
   "hostName": "JERRY-PC", "platform": "win32",
   "startedAt": 1764331200000,
   "features": { "approvals": true, "questions": true, "uploads": true, "downloads": true,
-                "deliverables": true, "modelSwitch": true, "createSession": true, "search": false },
+                "deliverables": true, "modelSwitch": true, "createSession": true, "search": false,
+                "context": true, "composer": true },
   "approvalMode": "auto",
   "limits": { "maxUploadBytes": 67108864, "maxMessageChars": 100000 },
   "defaults": { "provider": "opencode-go", "model": "deepseek-v4.1-flash", "reasoningEffort": "max" }
 }
 ```
 - `features.approvals=false` 表示手机端无法直接回答审批（只展示请求内容与「请在电脑上处理」）；`features.questions` 同理。
+- `features.context`：Host 能提供上下文用量（§2.9），手机端才显示上下文小图标；`features.composer`：Host 能提供指令/技能目录（§2.10）与指令执行（§2.11），手机端才显示输入框上方的选择按钮。
 - `approvalMode`：`auto`（桌面不在线时手机接管）| `always`（手机接管）| `never`（只读）。手机端按此决定审批卡是否可出现按钮。
 
 `POST /api/v1/devices`  `{ "name": "Pixel 9", "platform": "android" }` → `{ "ok": true }`（记入面板设备列表）
@@ -133,6 +135,11 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
     "createdAt": 1764300000000, "updatedAt": 1764330000000,
     "pinned": false, "archived": false,
     "model": { "provider": "opencode-go", "model": "deepseek-v4.1-flash", "reasoningEffort": "max" },
+    "context": {
+      "usedTokens": 123456, "pressureTokens": 120000, "projectedTokens": 123456,
+      "contextWindow": 1000000, "percent": 12,
+      "breakdown": { "systemTokens": 8000, "toolsTokens": 12000, "messageTokens": 103456 }
+    },
     "turnStartedAt": 1764329990000,
     "queue": [ { "id": "q_1", "text": "下一条待处理的消息…" } ],
     "pending": {
@@ -149,6 +156,7 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
 }
 ```
 - **子代理会话**（`origin:'subagent'`）的详情返回 `readOnly:true`、`subagent:true`、`parentSessionId`；`queue` 恒为 `[]`、`pending` 恒为空（Host 不向子代理路由提供 state/queue），`workspaceId` 在未注册 workspace 时用 `dir:<cwd>`。客户端对 `readOnly:true` 的会话只展示历史与元信息。只有 `parentSession` 元数据的 seeded 会话走普通详情（有 queue/pending、可写）。
+- `context`：上下文用量（§2.9），没有可用的占用数据时为 `null`。该字段随 `session` SSE 帧一起更新，客户端无需额外轮询。
 
 ### 2.3 历史消息（倒序分页）
 `GET /api/v1/sessions/{id}/messages?limit=30&before=<seq>`
@@ -213,6 +221,64 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
 }
 ```
 
+### 2.9 上下文用量
+`GET /api/v1/sessions/{id}/context`（是否可用见 `features.context`）
+```json
+{
+  "context": {
+    "usedTokens": 123456,
+    "pressureTokens": 120000,
+    "projectedTokens": 123456,
+    "contextWindow": 1000000,
+    "percent": 12,
+    "breakdown": { "systemTokens": 8000, "toolsTokens": 12000, "messageTokens": 103456 },
+    "model": { "provider": "opencode-go", "model": "deepseek-v4.1-flash" }
+  }
+}
+```
+- 取值与桌面端输入框下方的小圆环一致：`usedTokens = projectedTokens ?? pressureTokens`，`percent = min(100, round(usedTokens / contextWindow * 100))`。
+- `pressureTokens`：最近一次模型请求的提示词规模（未缓存输入 + 缓存读/写）；`projectedTokens`：下一次请求预计规模；`contextWindow`：当前模型路由的上下文容量。
+- `breakdown` 是启发式构成（系统提示词 / 工具 / 对话），只用于展示大致构成，**不是**计费数据；Host 未提供时省略。
+- 三者的可用性独立：Host 只报出压力但没报容量时依然返回，`percent` 与 `contextWindow` 省略（客户端应隐藏圆环或显示为不可用）。
+- 会话从未发生模型请求（新会话）时返回 `{ "context": null }`。
+- 该对象同时内嵌在 §2.2 会话详情与会话列表项的 `context` 字段中；SSE 的 `session` 帧会随压力变化推送更新（节流），客户端不要高频轮询本接口。
+
+### 2.10 指令与技能目录
+`GET /api/v1/sessions/{id}/composer`（是否可用见 `features.composer`）
+```json
+{
+  "sessionId": "s_1",
+  "commands": [
+    { "name": "compact", "title": "压缩上下文", "description": "压缩较早的对话，释放上下文空间",
+      "hint": null, "needsInput": false, "attachments": false, "group": "command", "plugin": null },
+    { "name": "goal", "title": "目标", "description": "设置或查看长期任务的目标",
+      "hint": "<目标描述>", "needsInput": true, "attachments": false, "group": "command", "plugin": null },
+    { "name": "deploy", "title": "deploy", "description": "Run deployment",
+      "hint": "<env>", "needsInput": true, "attachments": false, "group": "plugin", "plugin": "部署插件" }
+  ],
+  "skills": [
+    { "name": "office-xlsx", "title": "office-xlsx", "description": "创建/读取 Excel 表格", "modelInvocable": true }
+  ]
+}
+```
+- `commands`：Host 的命令目录（已按“指令组在前、插件组在后”排序）。`group:"command"` 是**核心**第一方指令（压缩上下文 / 目标 / 计划 / 反馈，`title`/`description` 已本地化成中文，顺序固定）；`group:"plugin"` 是插件或其他扩展注册的指令（含 `FastFollow` 的 `computer-use` 这类运行时注册、没有 `definitionId` 的命令），`plugin` 给出插件显示名（无法判定时用命令名）；插件组内再按插件名、标题排序。
+- 需要桌面交互弹窗的指令（权限 / 导出日志 / 模型选择）不在手机目录中，手机用已有的模型/权限入口。
+- `needsInput:true`（或 `hint` 非空）表示该指令需要参数：客户端把 `/name ` 插入输入框让用户继续编辑；`needsInput:false` 的指令点击后可直接执行（见 §2.11）。
+- `skills`：当前会话组合下用户可调用的技能。技能没有 Host 执行接口，客户端选择后把 `/name ` 作为普通文本插入输入框，由 Host 在下一步自动加载技能正文。
+- 冷会话（未加载 Agent）也能取到核心指令与技能；此时可能缺少插件指令。
+- 会话不存在返回 404；Host 的指令或技能服务不可用时 `features.composer=false`，客户端不显示入口。
+
+### 2.11 执行指令
+`POST /api/v1/sessions/{id}/commands`
+```json
+{ "line": "/compact" }
+```
+- `line`：完整斜杠命令行（含 `/`；可带参数，如 `/goal 完成 1.0`）。首字节必须是 `/`。
+- 返回 `202 { "ok": true, "accepted": true }`：指令已受理并在 Host 上异步执行，结果通过会话事件进入转录（见 §6 `notice`），客户端不要阻塞等待。
+- 返回 `200 { "ok": false, "code": "unknown_command" }`：Host 没有该指令或语法不合法（`line` 不以 `/` 开头同样返回该码）。
+- 只读子代理会话返回 `409 subagent_read_only`；网关关闭远程控制时返回 `403 unauthorized`；会话无法唤醒时返回 `503 unavailable`。
+- 执行失败（例如回合运行中无法压缩）不会体现在本响应里，而是作为一条 `notice` 项进入转录（`/$name 失败：…`）。
+
 ## 3. 实时流（SSE）
 
 ### 3.1 建连
@@ -243,9 +309,9 @@ data: <一行 JSON>
 ```
 结构与 §2.1 相同。
 
-**`session`**（单个会话详情变化：标题/状态/模型/队列/审批/问答/交付物）
+**`session`**（单个会话详情变化：标题/状态/模型/队列/审批/问答/交付物/上下文用量）
 ```json
-{ "rev": 14, "session": { /* §2.2 session 对象 */ } }
+{ "rev": 14, "session": { /* §2.2 session 对象，含 context */ } }
 ```
 
 **`transcript`**（watch 后的初始历史，或 resync 后要求重发）
@@ -440,6 +506,7 @@ Block 类型：
 - 工具调用的 `input/output` 全量数据由客户端按需请求（v1 可只给截断文本；折叠展开只显示这里给的内容）。
 - 附件 URL 字段由服务器生成，已带 `token` 查询参数，客户端拼上 base URL 即可。
 - `notice` 用于渲染 DSH 的压缩、错误、系统提示等非对话内容。
+- 斜杠指令（§2.11，含桌面端执行的指令）折叠成 `role:"system"` 的 notice 项：执行中 `/$name 执行中…`，成功 `/$name 已完成`（Host 返回文本时追加在冒号后，≤400 字），失败 `/$name 失败：…`（`level:"error"`）。同一指令的 run/done 合并为一条 item（id 由 commandId 派生）。
 - 单条 item 的 JSON 建议 ≤64KB（工具输出截断），分页每页默认 30 条。
 
 ## 7. 客户端行为要求
@@ -453,6 +520,8 @@ Block 类型：
 7. **通知**：App 前台时由 Web 端处理；后台由 Android 前台服务监听 SSE 的 `turn/approval/question` 事件发系统通知（点击打开对应会话）。
 8. **多地址与发现**：连接失败时按配对载荷 `urls` 顺序重试（每个地址 2–3s 超时）；全部失败后向 UDP 8766 发送 §1.3 探测包刷新候选再重试；仍失败时把 `GET /api/v1/health` 的 `hints` 展示给用户（提示同频段/手机热点/检查双频隔离）。
 9. **子代理会话**：以 `subagent:true`（= Host `origin:'subagent'`）识别，显示「子代理」徽标/折叠组并隐藏发送框、停止、改名、置顶、归档、换模型等写操作；可正常浏览历史与下载附件/文件。只有 `parentSession` 元数据、没有 `subagent` 标记的会话是普通会话，照常可写。
+10. **上下文用量**：`features.context=true` 时在对话页顶部显示小圆环与百分比；`context` 为 `null` 或缺少 `percent` 时不显示。点击展开面板：`~已用 / 容量` 与 `breakdown` 构成行。数据只随 `session` 帧更新，不做高频轮询；`breakdown` 标注为估算。
+11. **指令/技能入口**：`features.composer=true` 时在输入区显示入口（放在附件按钮上方）。选择需要参数的指令或技能时把 `/name ` 插入输入框（光标置尾）；点击不需要参数的指令直接 `POST /commands`，随后靠转录中的 notice 项反馈结果。目录拉取失败时静默隐藏入口，不打扰用户。
 
 ## 8. 兼容与演进
 

@@ -43,7 +43,7 @@ import { guessMime, truncateText } from './transcript.js'
 export const PROTOCOL_VERSION = 1
 
 /** Plugin version shown to clients (kept in sync with package.json). */
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.2.0'
 
 /** Cookie carrying the browser-session token for the mobile web UI. */
 const TOKEN_COOKIE = 'dsh_remote_token'
@@ -786,6 +786,12 @@ code{background:#1b1f27;padding:2px 6px;border-radius:4px;word-break:break-all}<
       if (req.method === 'GET') return this.handleMessagesGet(req, res, url, sessionId)
       if (req.method === 'POST') return this.handleMessagesPost(req, res, sessionId)
     }
+    const contextMatch = /^\/sessions\/([^/]+)\/context$/.exec(route)
+    if (contextMatch !== null && req.method === 'GET') return this.handleSessionContext(req, res, decodeURIComponent(contextMatch[1]))
+    const composerMatch = /^\/sessions\/([^/]+)\/composer$/.exec(route)
+    if (composerMatch !== null && req.method === 'GET') return this.handleComposer(req, res, decodeURIComponent(composerMatch[1]))
+    const commandsMatch = /^\/sessions\/([^/]+)\/commands$/.exec(route)
+    if (commandsMatch !== null && req.method === 'POST') return this.handleCommand(req, res, decodeURIComponent(commandsMatch[1]))
     const cancelMatch = /^\/sessions\/([^/]+)\/cancel$/.exec(route)
     if (cancelMatch !== null && req.method === 'POST') return this.handleCancel(req, res, decodeURIComponent(cancelMatch[1]))
     const titleMatch = /^\/sessions\/([^/]+)\/title$/.exec(route)
@@ -1075,6 +1081,46 @@ code{background:#1b1f27;padding:2px 6px;border-radius:4px;word-break:break-all}<
     if (row !== undefined && row.origin === 'subagent') {
       throw new GatewayError(409, 'subagent_read_only', '子代理会话只能查看')
     }
+  }
+
+  /**
+   * `GET /sessions/{id}/context` — live context usage (§2.9).
+   * @param {import('node:http').IncomingMessage} req request.
+   * @param {import('node:http').ServerResponse} res response.
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<void>} resolves after responding.
+   */
+  async handleSessionContext(_req, res, sessionId) {
+    sendJson(res, 200, { context: await this.sessions.contextOf(sessionId) })
+  }
+
+  /**
+   * `GET /sessions/{id}/composer` — command and skill catalog (§2.10).
+   * @param {import('node:http').IncomingMessage} req request.
+   * @param {import('node:http').ServerResponse} res response.
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<void>} resolves after responding.
+   */
+  async handleComposer(_req, res, sessionId) {
+    sendJson(res, 200, await this.sessions.composerCatalog(sessionId))
+  }
+
+  /**
+   * `POST /sessions/{id}/commands` — admit one slash-command line (§2.11).
+   *
+   * The Host execution is asynchronous (compaction can take minutes), so the
+   * response only reports admission; outcome arrives through transcript notices.
+   * @param {import('node:http').IncomingMessage} req request.
+   * @param {import('node:http').ServerResponse} res response.
+   * @param {string} sessionId Session identity.
+   * @returns {Promise<void>} resolves after responding.
+   */
+  async handleCommand(req, res, sessionId) {
+    this.requireRemoteControl()
+    this.ensureWritableSession(sessionId)
+    const body = await this.jsonBody(req, 64 * 1024)
+    const result = await this.sessions.executeCommandLine(sessionId, body?.line)
+    sendJson(res, result.ok === true ? 202 : 200, result)
   }
 
   /**

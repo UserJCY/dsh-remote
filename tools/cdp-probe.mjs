@@ -8,6 +8,7 @@
  *                            [--width=390] [--height=880] [--scale=2]
  *                            [--eval="document.querySelectorAll('.session').length"]
  *                            [--click="<css selector>"] [--full-page] [--touch-scroll] [--anchor-test] [--preview-test] [--subagent-test]
+ *                            [--context-test] [--composer-test] [--composer-degrade-test]
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -22,7 +23,7 @@ const CHROME_CANDIDATES = [
 /**
  * Parse CLI arguments.
  * @param {string[]} argv process arguments after node/script.
- * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean }} options.
+ * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean, contextTest: boolean, composerTest: boolean, composerDegradeTest: boolean }} options.
  */
 function parseArgs(argv) {
   const options = {
@@ -39,6 +40,9 @@ function parseArgs(argv) {
     anchorTest: false,
     previewTest: false,
     subagentTest: false,
+    contextTest: false,
+    composerTest: false,
+    composerDegradeTest: false,
   }
   for (const arg of argv.slice(1)) {
     const [key, ...rest] = arg.split('=')
@@ -55,6 +59,9 @@ function parseArgs(argv) {
     else if (key === '--anchor-test') options.anchorTest = true
     else if (key === '--preview-test') options.previewTest = true
     else if (key === '--subagent-test') options.subagentTest = true
+    else if (key === '--context-test') options.contextTest = true
+    else if (key === '--composer-test') options.composerTest = true
+    else if (key === '--composer-degrade-test') options.composerDegradeTest = true
   }
   return options
 }
@@ -222,6 +229,425 @@ try {
   if (typeof layout.scrollWidth === 'number' && typeof layout.innerWidth === 'number' && layout.scrollWidth > layout.innerWidth + 1) {
     console.error(`LAYOUT FAILED: 出现横向滚动 scrollWidth=${layout.scrollWidth} innerWidth=${layout.innerWidth}`)
     process.exitCode = 1
+  }
+  const capture = async (name) => {
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+    const outPath = path.join('docs/preview', name)
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
+    fs.writeFileSync(outPath, Buffer.from(shot.data, 'base64'))
+    console.log('SHOT:', outPath)
+  }
+  if (options.contextTest) {
+    // 上下文圆环 + 面板（PROTOCOL §2.9 / §7.10）。
+    const readMeter = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => ({
+          meter: document.querySelector('.ctx-meter') !== null,
+          percent: document.querySelector('.ctx-percent')?.textContent?.trim() ?? null,
+          slot: document.getElementById('context-meter-slot') !== null,
+          sheetOpen: document.querySelector('.ctx-sheet') !== null
+        }))()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const meter = await readMeter()
+    console.log('CONTEXT-METER:', JSON.stringify(meter))
+    if (meter === null || meter.meter !== true || /^\d+%$/.test(String(meter.percent)) === false) {
+      console.error('CONTEXT FAILED: 顶栏没有上下文圆环或百分比')
+      process.exitCode = 1
+    }
+    await capture('context-meter.png')
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.ctx-meter')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    const sheetResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const sheet = document.querySelector('.ctx-sheet')
+        if (!sheet) return { open: false }
+        return {
+          open: true,
+          title: sheet.querySelector('.sheet-title')?.textContent?.trim() ?? '',
+          headline: sheet.querySelector('.ctx-headline')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+          figures: sheet.querySelector('.ctx-figures')?.textContent?.trim() ?? '',
+          segments: sheet.querySelectorAll('.ctx-bar-seg').length,
+          rows: [...sheet.querySelectorAll('.ctx-row')].map((node) => node.textContent?.replace(/\\s+/g, ' ').trim() ?? ''),
+          note: sheet.querySelector('.ctx-note')?.textContent?.trim() ?? ''
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const sheet = sheetResult.result?.value ?? null
+    console.log('CONTEXT-SHEET:', JSON.stringify(sheet))
+    if (sheet === null || sheet.open !== true) {
+      console.error('CONTEXT FAILED: 点圆环没有打开上下文面板')
+      process.exitCode = 1
+    } else {
+      if (sheet.title !== '上下文用量') {
+        console.error(`CONTEXT FAILED: 面板标题不对（${String(sheet.title)}）`)
+        process.exitCode = 1
+      }
+      if (String(sheet.headline).includes('%') === false || String(sheet.figures).includes('/') === false) {
+        console.error('CONTEXT FAILED: 面板缺少百分比或 ~已用 / 容量')
+        process.exitCode = 1
+      }
+      if (sheet.segments !== 3) {
+        console.error(`CONTEXT FAILED: breakdown 分段条应为 3 段，实际 ${sheet.segments}`)
+        process.exitCode = 1
+      }
+      if (sheet.rows.length !== 3) {
+        console.error(`CONTEXT FAILED: 面板应有 系统提示词/工具/对话 三行，实际 ${sheet.rows.length}`)
+        process.exitCode = 1
+      }
+      if (String(sheet.note).includes('估算') === false) {
+        console.error('CONTEXT FAILED: 面板缺少「估算值」说明')
+        process.exitCode = 1
+      }
+    }
+    await capture('context-sheet.png')
+    // 面板打开期间收到 session 帧（compact 改变 context）应实时刷新。
+    const liveBefore = await cdp.send('Runtime.evaluate', {
+      expression: `(() => ({
+        percent: document.querySelector('.ctx-headline-percent')?.textContent?.trim() ?? null,
+        figures: document.querySelector('.ctx-figures')?.textContent?.trim() ?? null
+      }))()`,
+      returnByValue: true,
+    })
+    await cdp.send('Runtime.evaluate', {
+      expression: `fetch('/api/v1/sessions/s_1/commands', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer mock-token' },
+        body: JSON.stringify({ line: '/compact' })
+      }).then((response) => response.status)`,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 2400))
+    const liveAfter = await cdp.send('Runtime.evaluate', {
+      expression: `(() => ({
+        open: document.querySelector('.ctx-sheet') !== null,
+        percent: document.querySelector('.ctx-headline-percent')?.textContent?.trim() ?? null,
+        figures: document.querySelector('.ctx-figures')?.textContent?.trim() ?? null
+      }))()`,
+      returnByValue: true,
+    })
+    const live = liveAfter.result?.value ?? null
+    console.log('CONTEXT-LIVE:', JSON.stringify({ before: liveBefore.result?.value ?? null, after: live }))
+    if (live === null || live.open !== true || live.percent === (liveBefore.result?.value?.percent ?? null)) {
+      console.error('CONTEXT FAILED: 面板打开期间收到 session 帧后没有实时更新')
+      process.exitCode = 1
+    }
+    await capture('context-sheet-live.png')
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.ctx-sheet .sheet-cancel')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  if (options.composerTest) {
+    // 输入区指令/技能入口（PROTOCOL §2.10 / §2.11 / §7.11）。
+    const readButton = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const tools = document.querySelector('.composer-tools-btn')
+          const attach = document.querySelector('.attach-btn')
+          if (!(tools instanceof HTMLElement) || !(attach instanceof HTMLElement)) return { tools: false }
+          const toolsRect = tools.getBoundingClientRect()
+          const attachRect = attach.getBoundingClientRect()
+          return {
+            tools: true,
+            label: tools.getAttribute('aria-label'),
+            aboveAttach: toolsRect.bottom <= attachRect.top + 2,
+            meterPercent: document.querySelector('.ctx-percent')?.textContent?.trim() ?? null
+          }
+        })()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const button = await readButton()
+    console.log('COMPOSER-BUTTON:', JSON.stringify(button))
+    if (button === null || button.tools !== true || button.aboveAttach !== true) {
+      console.error('COMPOSER FAILED: 输入区没有「指令与技能」入口或没有位于附件按钮上方')
+      process.exitCode = 1
+    }
+    await capture('composer-button.png')
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.composer-tools-btn')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const pickerResult = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const panel = document.querySelector('.tools-sheet-panel')
+        if (!panel) return { open: false }
+        return {
+          open: true,
+          title: panel.querySelector('.sheet-title')?.textContent?.trim() ?? '',
+          loading: panel.querySelectorAll('.tools-skeleton').length,
+          sections: [...panel.querySelectorAll('.tools-section')].map((section) => ({
+            title: section.querySelector('.tools-section-title')?.textContent?.trim() ?? '',
+            names: [...section.querySelectorAll('.tool-row')].map((row) => ({
+              name: row.querySelector('.tool-row-name')?.textContent ?? '',
+              trailing: row.querySelector('.tool-row-plus')?.textContent?.trim() ?? '',
+              isRun: row.querySelector('.tool-row-plus')?.classList.contains('is-run') === true
+            }))
+          })),
+          subtitles: [...panel.querySelectorAll('.tools-subtitle')].map((node) => node.textContent?.trim() ?? '')
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const picker = pickerResult.result?.value ?? null
+    console.log('COMPOSER-PICKER:', JSON.stringify(picker))
+    if (picker === null || picker.open !== true) {
+      console.error('COMPOSER FAILED: 点入口没有打开指令/技能弹层')
+      process.exitCode = 1
+    } else {
+      if (picker.title !== '指令与技能') {
+        console.error(`COMPOSER FAILED: 弹层标题不对（${String(picker.title)}）`)
+        process.exitCode = 1
+      }
+      const titles = picker.sections.map((section) => section.title)
+      if (titles.length !== 3 || titles[0] !== '指令' || titles[1] !== '插件' || titles[2] !== '技能') {
+        console.error(`COMPOSER FAILED: 分组顺序应为 指令/插件/技能，实际 ${JSON.stringify(titles)}`)
+        process.exitCode = 1
+      }
+      const names = picker.sections.flatMap((section) => section.names.map((row) => row.name))
+      for (const expected of ['/compact', '/goal', '/deploy', '/release', '/office-xlsx', '/office-docx']) {
+        if (names.includes(expected) === false) {
+          console.error(`COMPOSER FAILED: 弹层缺少 ${expected}`)
+          process.exitCode = 1
+        }
+      }
+      const rowsByName = new Map(picker.sections.flatMap((section) => section.names).map((row) => [row.name, row]))
+      const compactRow = rowsByName.get('/compact')
+      const goalRow = rowsByName.get('/goal')
+      if (compactRow === undefined || compactRow.trailing !== '▶' || compactRow.isRun !== true) {
+        console.error('COMPOSER FAILED: 直接执行的指令行尾应是 ▶（执行），不能是 ＋（插入）')
+        process.exitCode = 1
+      }
+      if (goalRow === undefined || goalRow.trailing !== '＋' || goalRow.isRun !== false) {
+        console.error('COMPOSER FAILED: 需要参数的指令行尾应是 ＋（插入）')
+        process.exitCode = 1
+      }
+      const skillRow = rowsByName.get('/office-xlsx')
+      if (skillRow === undefined || skillRow.trailing !== '＋') {
+        console.error('COMPOSER FAILED: 技能行尾应是 ＋（插入）')
+        process.exitCode = 1
+      }
+      if (picker.subtitles.includes('部署插件') === false || picker.subtitles.includes('发布插件') === false) {
+        console.error('COMPOSER FAILED: 插件指令没有按插件显示名分组')
+        process.exitCode = 1
+      }
+      if (picker.loading !== 0) {
+        console.error('COMPOSER FAILED: 目录已加载完仍显示加载骨架')
+        process.exitCode = 1
+      }
+    }
+    await capture('composer-picker.png')
+    // 技能在弹层底部：滚动到底部应可达，点选后插入 `/name `（带尾空格、光标置尾）。
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => { const body = document.querySelector('.tools-sheet-panel .sheet-body'); if (body) body.scrollTop = body.scrollHeight; return true })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const skillVisible = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const body = document.querySelector('.tools-sheet-panel .sheet-body')
+        const row = [...document.querySelectorAll('.tool-row')].find((node) => node.getAttribute('data-name') === 'office-xlsx')
+        if (!body || !row) return { ok: false }
+        const bodyRect = body.getBoundingClientRect()
+        const rowRect = row.getBoundingClientRect()
+        return {
+          ok: true,
+          scrollable: body.scrollHeight > body.clientHeight,
+          scrollTop: body.scrollTop,
+          visible: rowRect.top >= bodyRect.top - 1 && rowRect.bottom <= bodyRect.bottom + 1
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const skillInfo = skillVisible.result?.value ?? null
+    console.log('COMPOSER-SKILLS:', JSON.stringify(skillInfo))
+    await capture('composer-skills.png')
+    if (skillInfo === null || skillInfo.ok !== true || skillInfo.visible !== true) {
+      console.error('COMPOSER FAILED: 技能区滚不到底或技能行不可见')
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', { expression: `[...document.querySelectorAll('.tool-row')].find((row) => row.getAttribute('data-name') === 'office-xlsx')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const skillInsert = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const input = document.getElementById('composer-input')
+        return { sheetOpen: document.querySelector('.tools-sheet-panel') !== null, value: input?.value ?? null, caret: input?.selectionStart ?? null, length: input?.value.length ?? null }
+      })()`,
+      returnByValue: true,
+    })
+    const skillInserted = skillInsert.result?.value ?? null
+    console.log('COMPOSER-SKILL-INSERT:', JSON.stringify(skillInserted))
+    if (skillInserted === null || skillInserted.sheetOpen !== false || skillInserted.value !== '/office-xlsx ' || skillInserted.caret !== skillInserted.length) {
+      console.error('COMPOSER FAILED: 点技能没有把 `/name ` 插入输入框（尾空格/光标置尾）')
+      process.exitCode = 1
+    }
+    await capture('composer-skills-inserted.png')
+    await cdp.send('Runtime.evaluate', { expression: `(() => { const input = document.getElementById('composer-input'); if (input) { input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })) } return true })()`, returnByValue: true })
+    // needsInput 指令：重新打开弹层，插入输入框、保留草稿、光标置尾。
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.composer-tools-btn')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('#composer-input') && (document.getElementById('composer-input').value = '已有草稿', true)`, returnByValue: true })
+    await cdp.send('Runtime.evaluate', { expression: `[...document.querySelectorAll('.tool-row')].find((row) => row.getAttribute('data-name') === 'goal')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const afterInput = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const input = document.getElementById('composer-input')
+        return {
+          sheetOpen: document.querySelector('.tools-sheet-panel') !== null,
+          value: input?.value ?? null,
+          caret: input?.selectionStart ?? null,
+          length: input?.value.length ?? null
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const inserted = afterInput.result?.value ?? null
+    console.log('COMPOSER-INSERT:', JSON.stringify(inserted))
+    if (inserted === null || inserted.sheetOpen !== false || String(inserted.value).includes('/goal ') === false || String(inserted.value).startsWith('已有草稿') === false) {
+      console.error('COMPOSER FAILED: needsInput 指令没有正确插入输入框（或没保留草稿/关闭弹层）')
+      process.exitCode = 1
+    }
+    if (inserted !== null && inserted.caret !== inserted.length) {
+      console.error('COMPOSER FAILED: 插入后光标没有在末尾')
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', { expression: `(() => { const input = document.getElementById('composer-input'); if (input) { input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); input.blur() } return true })()`, returnByValue: true })
+    // 无参数指令：直接执行，靠 notice 反馈；context 圆环应随 session 帧更新。
+    const meterBefore = await cdp.send('Runtime.evaluate', {
+      expression: `document.querySelector('.ctx-percent')?.textContent?.trim() ?? null`,
+      returnByValue: true,
+    })
+    const percentBefore = meterBefore.result?.value ?? null
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.composer-tools-btn')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    await cdp.send('Runtime.evaluate', { expression: `[...document.querySelectorAll('.tool-row')].find((row) => row.getAttribute('data-name') === 'compact')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const toast = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const node = document.querySelector('.toast')
+        if (!node) return { text: '', found: false }
+        const rect = node.getBoundingClientRect()
+        return {
+          found: true,
+          text: (document.getElementById('toast-root')?.textContent ?? '').trim(),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          whiteSpace: getComputedStyle(node).whiteSpace
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const toastInfo = toast.result?.value ?? null
+    console.log('COMPOSER-TOAST:', JSON.stringify(toastInfo))
+    await capture('composer-command.png')
+    if (toastInfo === null || toastInfo.found !== true || String(toastInfo.text).includes('已提交') === false) {
+      console.error('COMPOSER FAILED: 执行指令后没有出现「已提交」toast')
+      process.exitCode = 1
+    } else if (toastInfo.height > 40 || toastInfo.width < 60) {
+      console.error(`COMPOSER FAILED: 短 toast 被压成窄条（width=${toastInfo.width} height=${toastInfo.height}）`)
+      process.exitCode = 1
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2400))
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => { const scroll = document.getElementById('doc-scroll'); if (scroll) scroll.scrollTop = scroll.scrollHeight; return true })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const afterCommand = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const summaries = [...document.querySelectorAll('#messages .sys-msg .sys-summary')].map((node) => node.textContent?.trim() ?? '')
+        return {
+          transcript: document.getElementById('messages')?.textContent ?? '',
+          summaries,
+          noticeDone: summaries.some((text) => text.includes('/compact 已完成')),
+          percent: document.querySelector('.ctx-percent')?.textContent?.trim() ?? null
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const commandResult = afterCommand.result?.value ?? null
+    console.log('COMPOSER-COMMAND:', JSON.stringify({ toast: toastInfo?.text ?? '', percentBefore, result: commandResult }))
+    if (commandResult === null || commandResult.noticeDone !== true) {
+      console.error('COMPOSER FAILED: 转录里没有出现「/compact 已完成」系统 notice')
+      process.exitCode = 1
+    }
+    if (commandResult !== null && percentBefore !== null && commandResult.percent === percentBefore) {
+      console.error('COMPOSER FAILED: 指令执行后上下文圆环没有随 session 帧更新')
+      process.exitCode = 1
+    }
+    await capture('composer-command-notice.png')
+  }
+  if (options.composerDegradeTest) {
+    // 降级：features.composer=false 时不渲染/隐藏入口；GET /composer 失败时静默隐藏入口。
+    const origin = new URL(options.url).origin
+    const setMockFeatures = async (patch) => {
+      await fetch(`${origin}/api/v1/mock/features`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+    }
+    await setMockFeatures({ composer: false })
+    const featureOffUrl = new URL(options.url)
+    featureOffUrl.hash = '#/session/s_1'
+    await cdp.send('Page.navigate', { url: featureOffUrl.toString() })
+    await new Promise((resolve) => setTimeout(resolve, 5200))
+    const featureOff = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const button = document.querySelector('.composer-tools-btn')
+        return {
+          toolsPresent: button !== null,
+          toolsHidden: button === null || button.hidden === true,
+          sheet: document.querySelector('.tools-sheet-panel') !== null,
+          attach: document.querySelector('.attach-btn') !== null,
+          composer: document.getElementById('composer') !== null
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const featureOffInfo = featureOff.result?.value ?? null
+    console.log('COMPOSER-DEGRADE-FEATURE-OFF:', JSON.stringify(featureOffInfo))
+    if (featureOffInfo === null || featureOffInfo.toolsHidden !== true || featureOffInfo.sheet !== false || featureOffInfo.attach !== true) {
+      console.error('COMPOSER FAILED: features.composer=false 时入口没有隐藏（或损坏了附件按钮）')
+      process.exitCode = 1
+    }
+    await capture('composer-degrade-feature-off.png')
+    await setMockFeatures({ composer: true })
+    const failUrl = new URL(options.url)
+    failUrl.hash = '#/session/s_6'
+    await cdp.send('Page.navigate', { url: failUrl.toString() })
+    await new Promise((resolve) => setTimeout(resolve, 5200))
+    const failButton = await cdp.send('Runtime.evaluate', {
+      expression: `document.querySelector('.composer-tools-btn') !== null`,
+      returnByValue: true,
+    })
+    if (failButton.result?.value !== true) {
+      console.error('COMPOSER FAILED: GET /composer 失败用例页面没有入口按钮（无法验证失败后隐藏）')
+      process.exitCode = 1
+    }
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.composer-tools-btn')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 1800))
+    const afterFail = await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const button = document.querySelector('.composer-tools-btn')
+        return {
+          tools: button !== null,
+          hidden: button?.hidden === true || button === null,
+          sheet: document.querySelector('.tools-sheet-panel') !== null,
+          toast: (document.getElementById('toast-root')?.textContent ?? '').trim()
+        }
+      })()`,
+      returnByValue: true,
+    })
+    const failInfo = afterFail.result?.value ?? null
+    console.log('COMPOSER-DEGRADE-FETCH-FAIL:', JSON.stringify(failInfo))
+    if (failInfo === null || failInfo.hidden !== true || failInfo.sheet !== false) {
+      console.error('COMPOSER FAILED: GET /composer 失败后入口没有静默隐藏/弹层没有关闭')
+      process.exitCode = 1
+    }
+    await capture('composer-degrade-fetch-fail.png')
   }
   if (options.anchorTest) {
     // 链接回归：同源文件链接必须 preventDefault 后打开应用内预览（[data-preview]），
@@ -636,6 +1062,8 @@ try {
       sub: document.getElementById('session-sub')?.textContent ?? null,
       composer: document.getElementById('composer') !== null,
       composerInput: document.getElementById('composer-input') !== null,
+      meter: document.querySelector('.ctx-meter') !== null,
+      toolsButton: document.querySelector('.composer-tools-btn') !== null,
       readonlyNote: document.getElementById('readonly-note')?.textContent ?? null,
       parentLink: document.querySelector('.readonly-parent')?.getAttribute('href') ?? null,
       msgs: document.querySelectorAll('#messages .msg').length,
@@ -652,6 +1080,10 @@ try {
       }
       if (sessionInfo.composer !== false || sessionInfo.composerInput !== false) {
         console.error('SUBAGENT FAILED: 子代理会话仍然显示 composer（应只读）')
+        process.exitCode = 1
+      }
+      if (sessionInfo.meter !== false || sessionInfo.toolsButton !== false) {
+        console.error('SUBAGENT FAILED: 只读子代理会话不应显示上下文圆环/指令入口')
         process.exitCode = 1
       }
       if (String(sessionInfo.readonlyNote ?? '').includes('子代理会话') === false) {
@@ -787,7 +1219,7 @@ try {
           await new Promise((resolve) => setTimeout(resolve, 500))
           state = await readState()
         }
-        if (typeof state?.scrollTop === 'number' && state.scrollTop <= before.scrollTop + 20) {
+        if (typeof state?.scrollTop === 'number' && state.scrollTop >= before.scrollTop - 20) {
           console.log('TOUCH-SCROLL: 合成滚动手势不可用，改用直接设置 scrollTop（仍会触发原生 scroll 事件）')
           await scrollTo(Math.max(0, before.scrollTop - 420))
           await new Promise((resolve) => setTimeout(resolve, 300))
@@ -859,6 +1291,19 @@ try {
   fs.writeFileSync(options.out, Buffer.from(screenshot.data, 'base64'))
   console.log('TEXT:', JSON.stringify(String(textResult.result?.value ?? '').slice(0, 1200)))
   console.log('SCREENSHOT:', options.out)
+  if (options.contextTest || options.composerTest) {
+    const runtimeErrors = cdp.events.filter((event) => event.method === 'Runtime.exceptionThrown'
+      || (event.method === 'Runtime.consoleAPICalled' && event.params?.type === 'error'))
+    const logErrors = cdp.events.filter((event) => event.method === 'Log.entryAdded' && event.params?.entry?.level === 'error' && event.params?.entry?.source !== 'network')
+    console.log('CONSOLE-ERRORS:', JSON.stringify({ runtime: runtimeErrors.length, log: logErrors.length }))
+    if (runtimeErrors.length > 0 || logErrors.length > 0) {
+      console.error('PROBE FAILED: 页面出现 console error', JSON.stringify({
+        runtime: runtimeErrors.slice(0, 3).map((event) => event.params?.exceptionDetails?.text ?? event.params?.args?.map((arg) => arg.value ?? arg.description).join(' ')),
+        log: logErrors.slice(0, 3).map((event) => event.params?.entry?.text),
+      }))
+      process.exitCode = 1
+    }
+  }
   cdp.close()
 } catch (error) {
   console.error('PROBE FAILED:', String(error?.stack ?? error))

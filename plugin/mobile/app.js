@@ -87,6 +87,11 @@ const state = {
   modelNames: {},
   toolGroupOpen: new Map(),
   subagentOpen: readSubagentOpen(),
+  composerCatalog: new Map(),
+  composerCatalogLoading: new Set(),
+  composerUnavailable: new Set(),
+  composerSheetSessionId: '',
+  contextSheetOpen: false,
   attachments: [],
   uploading: [],
   connectError: '',
@@ -363,6 +368,11 @@ async function refreshServer() {
   state.defaults = server.defaults ?? null
   state.approvalMode = typeof server.approvalMode === 'string' ? server.approvalMode : 'auto'
   cache.cacheServer(state.server).catch(() => {})
+  if (state.route.name === 'session') {
+    renderContextMeter()
+    updateComposerToolsButton()
+    updateContextSheetIfOpen()
+  }
   if (state.route.name === 'connect') renderConnectError()
 }
 
@@ -535,6 +545,7 @@ function applySessionDetail(session) {
   if (questionsChanged) state.pendingQuestions = questions
   state.sessionLoading = false
   updateSessionHeader()
+  updateContextSheetIfOpen()
   if (approvalsChanged || questionsChanged) renderPending(false)
   updateComposer()
   // 列表摘要可能还没带 readOnly/subagent（旧网关或深链直接进会话），详情到达后切换只读布局。
@@ -851,6 +862,8 @@ function renderSessionPage() {
   bindDocScroll()
   renderLoadEarlier()
   observeDocResize()
+  renderContextMeter()
+  updateComposerToolsButton()
   if (state.items.length > 0) {
     stickToBottom = true
     scrollToBottom()
@@ -1049,6 +1062,8 @@ function updateSessionHeader() {
     ].filter((part) => typeof part === 'string' && part !== '').join(' · ')
   }
   document.title = session?.title ? `${session.title} · DSH 远程` : 'DSH 远程'
+  renderContextMeter()
+  updateComposerToolsButton()
 }
 
 /** @returns {void} 更新连接状态相关的 DOM */
@@ -1062,6 +1077,303 @@ function updateConnectionUI() {
   }
   const listSub = document.querySelector('.page-list .topbar-sub')
   if (listSub !== null) listSub.innerHTML = views.connectionIndicatorHtml(state)
+}
+
+/**
+ * 更新顶栏上下文小圆环。
+ * @returns {void}
+ */
+function renderContextMeter() {
+  const slot = document.getElementById('context-meter-slot')
+  if (slot === null) return
+  const html = views.contextMeterHtml(state)
+  if (slot.innerHTML !== html) slot.innerHTML = html
+}
+
+/** @returns {void} 打开上下文用量弹层 */
+function openContextSheet() {
+  if (views.sessionContext(state) === null) return
+  state.contextSheetOpen = true
+  overlayRoot.innerHTML = [
+    '<div class="sheet-backdrop" data-action="sheet-close"></div>',
+    '<div class="sheet ctx-sheet" role="dialog" aria-label="上下文用量">',
+    '<div class="sheet-handle"></div>',
+    '<div class="sheet-title">上下文用量</div>',
+    `<div class="sheet-body">${views.contextSheetHtml(state)}</div>`,
+    '<button type="button" class="sheet-cancel" data-action="sheet-close">关闭</button>',
+    '</div>',
+  ].join('')
+}
+
+/** @returns {void} 会话帧到达时刷新已打开的上下文面板 */
+function updateContextSheetIfOpen() {
+  if (state.contextSheetOpen !== true) return
+  const body = overlayRoot.querySelector('.ctx-sheet .sheet-body')
+  if (body !== null) body.innerHTML = views.contextSheetHtml(state)
+}
+
+/** @returns {void} 按 features/只读/不可用状态显示或隐藏输入区入口 */
+function updateComposerToolsButton() {
+  const button = document.querySelector('.composer-tools-btn')
+  if (!(button instanceof HTMLElement)) return
+  const sessionId = state.route.name === 'session' ? state.route.id : ''
+  const hidden = state.features?.composer === false
+    || views.isReadOnlySession(state.session ?? state.sessionSummary)
+    || (sessionId !== '' && state.composerUnavailable.has(sessionId))
+  button.hidden = hidden
+}
+
+/**
+ * 规范化指令/技能目录。
+ * @param {any} payload GET /composer 响应
+ * @returns {{ commands: Array<Record<string, any>>, skills: Array<Record<string, any>> }} 目录
+ */
+function normalizeComposerCatalog(payload) {
+  /** @type {Array<Record<string, any>>} */
+  const commands = []
+  for (const entry of Array.isArray(payload?.commands) ? payload.commands : []) {
+    if (entry === null || typeof entry !== 'object') continue
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    if (name === '') continue
+    commands.push({
+      name,
+      title: typeof entry.title === 'string' && entry.title !== '' ? entry.title : name,
+      description: typeof entry.description === 'string' ? entry.description : '',
+      hint: typeof entry.hint === 'string' && entry.hint !== '' ? entry.hint : null,
+      needsInput: entry.needsInput === true,
+      group: entry.group === 'plugin' ? 'plugin' : 'command',
+      plugin: typeof entry.plugin === 'string' && entry.plugin !== '' ? entry.plugin : null,
+    })
+  }
+  /** @type {Array<Record<string, any>>} */
+  const skills = []
+  for (const entry of Array.isArray(payload?.skills) ? payload.skills : []) {
+    if (entry === null || typeof entry !== 'object') continue
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    if (name === '') continue
+    skills.push({
+      name,
+      title: typeof entry.title === 'string' && entry.title !== '' ? entry.title : name,
+      description: typeof entry.description === 'string' ? entry.description : '',
+    })
+  }
+  return { commands, skills }
+}
+
+/**
+ * 指令/技能入口的弹层框架。
+ * @returns {void}
+ */
+function renderComposerSheet() {
+  const sessionId = state.composerSheetSessionId
+  if (sessionId === '' || state.route.name !== 'session') return
+  state.contextSheetOpen = false
+  overlayRoot.innerHTML = [
+    '<div class="sheet-backdrop" data-action="sheet-close"></div>',
+    '<div class="sheet tools-sheet-panel" role="dialog" aria-label="指令与技能">',
+    '<div class="sheet-handle"></div>',
+    '<div class="sheet-title">指令与技能</div>',
+    `<div class="sheet-body" id="composer-sheet-body">${composerSheetHtml(sessionId)}</div>`,
+    '<button type="button" class="sheet-cancel" data-action="sheet-close">关闭</button>',
+    '</div>',
+  ].join('')
+}
+
+/** @returns {void} 只刷新弹层主体（列表加载完成时用） */
+function updateComposerSheetBodyIfOpen() {
+  const body = document.getElementById('composer-sheet-body')
+  if (body === null || state.composerSheetSessionId === '') return
+  body.innerHTML = composerSheetHtml(state.composerSheetSessionId)
+}
+
+/**
+ * 弹层主体 HTML（列表 / 加载骨架）。
+ * @param {string} sessionId 会话 id
+ * @returns {string} HTML
+ */
+function composerSheetHtml(sessionId) {
+  const catalog = state.composerCatalog.get(sessionId)
+  if (catalog !== undefined) return composerCatalogHtml(catalog)
+  return [
+    '<div class="tools-skeleton">',
+    '<div class="skeleton-row"><span class="skeleton-dot"></span><span class="skeleton-lines"><i></i><i></i></span></div>'.repeat(4),
+    '</div>',
+  ].join('')
+}
+
+/**
+ * 指令/技能列表。
+ * @param {{ commands: Array<Record<string, any>>, skills: Array<Record<string, any>> }} catalog 目录
+ * @returns {string} HTML
+ */
+function composerCatalogHtml(catalog) {
+  const commands = Array.isArray(catalog.commands) ? catalog.commands : []
+  const skills = Array.isArray(catalog.skills) ? catalog.skills : []
+  const builtin = commands.filter((command) => command.group !== 'plugin')
+  const pluginCommands = commands.filter((command) => command.group === 'plugin')
+  /** @type {Map<string, Array<Record<string, any>>>} */
+  const pluginGroups = new Map()
+  for (const command of pluginCommands) {
+    const key = typeof command.plugin === 'string' && command.plugin !== '' ? command.plugin : '插件'
+    const list = pluginGroups.get(key) ?? []
+    list.push(command)
+    pluginGroups.set(key, list)
+  }
+  /** @type {string[]} */
+  const parts = []
+  if (builtin.length > 0) parts.push(toolsSectionHtml('指令', builtin.map(composerCommandRowHtml).join('')))
+  if (pluginGroups.size > 0) {
+    const groups = [...pluginGroups.entries()]
+      .map(([name, list]) => `<div class="tools-subtitle">${esc(name)}</div>${list.map(composerCommandRowHtml).join('')}`)
+      .join('')
+    parts.push(toolsSectionHtml('插件', groups))
+  }
+  if (skills.length > 0) parts.push(toolsSectionHtml('技能', skills.map(composerSkillRowHtml).join('')))
+  if (parts.length === 0) return '<div class="tools-empty">暂无可用指令</div>'
+  return `<div class="tools-sheet" data-composer-catalog="1">${parts.join('')}</div>`
+}
+
+/**
+ * @param {string} title 分组标题
+ * @param {string} inner 内容
+ * @returns {string} HTML
+ */
+function toolsSectionHtml(title, inner) {
+  return `<section class="tools-section"><div class="tools-section-title">${esc(title)}</div>${inner}</section>`
+}
+
+/**
+ * @param {Record<string, any>} command 指令
+ * @returns {string} HTML
+ */
+function composerCommandRowHtml(command) {
+  const needsInput = command.needsInput === true || (typeof command.hint === 'string' && command.hint.trim() !== '')
+  const hint = typeof command.hint === 'string' && command.hint !== '' ? `<span class="tool-row-hint">${esc(command.hint)}</span>` : ''
+  const description = typeof command.description === 'string' && command.description !== '' ? `<span class="tool-row-desc">${esc(command.description)}</span>` : ''
+  return [
+    `<button type="button" class="tool-row" data-action="composer-command" data-name="${esc(command.name)}" data-title="${esc(command.title)}" data-needs-input="${needsInput ? '1' : '0'}">`,
+    '<span class="tool-row-main">',
+    `<span class="tool-row-title">${esc(command.title)}<span class="tool-row-name">/${esc(command.name)}</span></span>`,
+    description,
+    hint,
+    '</span>',
+    needsInput
+      ? '<span class="tool-row-plus" aria-hidden="true">＋</span>'
+      : '<span class="tool-row-plus is-run" aria-label="执行" title="执行">▶</span>',
+    '</button>',
+  ].join('')
+}
+
+/**
+ * @param {Record<string, any>} skill 技能
+ * @returns {string} HTML
+ */
+function composerSkillRowHtml(skill) {
+  const description = typeof skill.description === 'string' && skill.description !== '' ? `<span class="tool-row-desc">${esc(skill.description)}</span>` : ''
+  return [
+    `<button type="button" class="tool-row" data-action="composer-skill" data-name="${esc(skill.name)}" data-title="${esc(skill.title)}">`,
+    '<span class="tool-row-main">',
+    `<span class="tool-row-title">${esc(skill.title)}<span class="tool-row-name">/${esc(skill.name)}</span></span>`,
+    description,
+    '</span>',
+    '<span class="tool-row-plus" aria-hidden="true">＋</span>',
+    '</button>',
+  ].join('')
+}
+
+/**
+ * 拉取指令/技能目录（每个会话缓存；失败时静默隐藏入口，不打扰用户）。
+ * @param {string} sessionId 会话 id
+ * @returns {Promise<void>} 完成
+ */
+async function loadComposerCatalog(sessionId) {
+  if (state.composerCatalogLoading.has(sessionId)) return
+  state.composerCatalogLoading.add(sessionId)
+  try {
+    const payload = await api.composerCatalog(sessionId)
+    state.composerCatalog.set(sessionId, normalizeComposerCatalog(payload))
+    updateComposerSheetBodyIfOpen()
+  } catch {
+    state.composerUnavailable.add(sessionId)
+    updateComposerToolsButton()
+    if (state.composerSheetSessionId === sessionId) closeSheet()
+  } finally {
+    state.composerCatalogLoading.delete(sessionId)
+  }
+}
+
+/** @returns {void} 打开指令/技能弹层 */
+function openComposerToolsSheet() {
+  if (state.route.name !== 'session') return
+  if (state.features?.composer === false) return
+  if (views.isReadOnlySession(state.session ?? state.sessionSummary)) return
+  const sessionId = state.route.id
+  if (state.composerUnavailable.has(sessionId)) return
+  state.composerSheetSessionId = sessionId
+  renderComposerSheet()
+  // 有缓存先展示、随后后台刷新；无缓存显示骨架并拉取（失败时弹层内可重试）。
+  void loadComposerCatalog(sessionId)
+}
+
+/**
+ * 点一条指令：需要参数则插入输入框；否则直接 POST /commands。
+ * @param {HTMLElement} element 行
+ * @returns {Promise<void>} 完成
+ */
+async function handleComposerCommand(element) {
+  const name = element.getAttribute('data-name') ?? ''
+  const title = element.getAttribute('data-title') ?? name
+  const needsInput = element.getAttribute('data-needs-input') === '1'
+  if (name === '' || state.route.name !== 'session') return
+  closeSheet()
+  if (needsInput) {
+    insertComposerText(`/${name} `)
+    return
+  }
+  const sessionId = state.route.id
+  showToast(`正在${title}…`)
+  try {
+    const result = await api.runCommand(sessionId, `/${name}`)
+    if (result?.accepted === true) showToast('已提交')
+    else if (result?.code === 'unknown_command') showToast('没有这个指令')
+    else showToast('指令未执行')
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) showToast('子代理会话只能查看')
+    else if (error instanceof Error && error.message !== '') showToast(error.message)
+    else showToast('指令执行失败')
+  }
+}
+
+/**
+ * 点一个技能：把 `/name ` 插入输入框。
+ * @param {HTMLElement} element 行
+ * @returns {void}
+ */
+function handleComposerSkill(element) {
+  const name = element.getAttribute('data-name') ?? ''
+  if (name === '') return
+  closeSheet()
+  insertComposerText(`/${name} `)
+}
+
+/**
+ * 把文字追加到输入框末尾（保留现有草稿），光标置尾并聚焦。
+ * @param {string} text 要插入的文字
+ * @returns {void}
+ */
+function insertComposerText(text) {
+  const input = /** @type {HTMLTextAreaElement | null} */ (document.getElementById('composer-input'))
+  if (input === null) return
+  const draft = input.value
+  const separator = draft !== '' && /\s$/.test(draft) === false ? ' ' : ''
+  input.value = `${draft}${separator}${text}`
+  input.focus()
+  try {
+    input.setSelectionRange(input.value.length, input.value.length)
+  } catch {
+    // 忽略。
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
 /** @returns {void} 更新输入区状态 */
@@ -1794,6 +2106,10 @@ function onClick(event) {
     case 'send': void onSend(); return
     case 'stop': void onStop(); return
     case 'attach': openAttachSheet(); return
+    case 'composer-tools': openComposerToolsSheet(); return
+    case 'composer-command': void handleComposerCommand(actionEl); return
+    case 'composer-skill': handleComposerSkill(actionEl); return
+    case 'context-meter': openContextSheet(); return
     case 'jump-bottom': scrollToBottom('smooth', true); return
     case 'load-earlier': void loadEarlier(); return
     case 'retry-messages': void refreshMessages(state.route.id); return
@@ -2633,6 +2949,8 @@ function openPromptSheet(options) {
 function closeSheet() {
   overlayRoot.innerHTML = ''
   sheetActions = []
+  state.contextSheetOpen = false
+  state.composerSheetSessionId = ''
 }
 
 // ---------------------------------------------------------------------------
