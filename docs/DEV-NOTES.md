@@ -111,9 +111,9 @@ adb install -r <apk>
 ```powershell
 .\gradlew.bat assembleDebugAndroidTest --console=plain
 adb install -r app\build\outputs\apk\androidTest\debug\app-debug-androidTest.apk
-# requireGateway=1 才跑「局域网里必须发现电脑」的用例（其它环境默认跳过）
+# requireGateway=1 才跑「局域网里必须发现电脑 / 必须解析出配对电脑」的用例（其它环境默认跳过）
 adb shell am instrument -w -e requireGateway 1 `
-  -e class com.myprogram.dsh_remote.LanDiscoveryInstrumentedTest `
+  -e class com.myprogram.dsh_remote.LanDiscoveryInstrumentedTest,com.myprogram.dsh_remote.GatewayResolverInstrumentedTest `
   com.myprogram.dsh_remote.test/androidx.test.runner.AndroidJUnitRunner
 ```
 真机需要用户连接并允许 USB 调试。局域网地址：`adb shell ip route` 或看 DSH 面板二维码。
@@ -143,4 +143,5 @@ adb shell am instrument -w -e requireGateway 1 `
 - **Gradle 必须用 Android Studio 的 JBR**：`services.gradle.org` 在这台机器上常被墙（wrapper 下载卡在 0 字节 `.part`），而 `gradlew.bat` 的 launcher 默认还是 Java 8、daemon 会去 foojay 下 JDK21。构建前固定 `$env:JAVA_HOME='F:\Program Files\Android Studio\jbr'`（JDK 21）；wrapper dist 已手动补到 `%USERPROFILE%\.gradle\wrapper\dists\gradle-9.4.1-bin\arn2x92ynaizyzdaamcbpbhtj`。
 - **真机黑屏排查顺序**（2026-12 起）：① `adb logcat -d | findstr DshRemote`，看 `startup paired=true base=…` 是否等于电脑当前 IP（`Get-NetIPAddress`/`/api/v1/health`）；② `adb forward tcp:9333 localabstract:webview_devtools_remote_<pid>` 后 `curl http://127.0.0.1:9333/json/list`，若 title=「网页无法打开」就是主文档加载失败（旧版此时没有任何原生 UI，整片黑）；③ UDP 发现可用性：向 `255.255.255.255:8766` 发 ASCII `DSH-REMOTE-DISCOVER/1`，正常回 `{"urls":["http://<电脑IP>:8765"]}`。
 - **连接门约定（App 1.3+）**：`WebScreen` 不允许绕过 `Gate` 直接 `loadUrl`——WebView 只在 `/api/v1/health` + `/api/v1/server` 探测成功后创建；手机页面 boot 结束必须置 `window.__dshRemoteReady=true`，否则原生 15s 看门狗会判定「没渲染出来」并覆盖错误页。
+- **地址无关连接（App 1.4+）**：`GatewayResolver` 把 `PairingConfig` 当身份，`saved` 地址只是加速缓存；保存地址失败后用 `LanDiscovery.discover(..., graceAfterFirstReplyMs=600)` 搜索，再用 `knownPairings`（最近配对）的令牌核对。多台电脑时当前配对优先。真机联调可直接跑 `GatewayResolverInstrumentedTest`（见 §5），它会打印 `resolve saved=… result=… elapsed=…`。
 - `tools/mock-gateway.mjs` 端口被占用会自动顺延（8787 → 8788），`cdp-probe` 的 URL 要跟着改；后台起的 mock 记得停。

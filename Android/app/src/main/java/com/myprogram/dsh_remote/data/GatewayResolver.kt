@@ -6,11 +6,11 @@ import kotlinx.coroutines.coroutineScope
  * 解析「现在能用的」电脑网关地址。
  *
  * 配对时保存的地址会随电脑的 DHCP 租约、路由器网段、Wi-Fi 频段变化而失效。
- * 以前 App 只会去连保存的旧地址：旧地址连不上时 WebView 只剩一片黑屏，没有任何提示。
- * 这里改成两步：
- *  1. 先依次探测已保存的地址（baseUrl + 候选地址）；
- *  2. 都失败时用 UDP 局域网发现找到电脑的当前地址，再验证令牌。
- * 探测过程中通过 [onStage] 上报阶段，供原生连接页展示。
+ * 这里不依赖保存的 IP，而是把「配对过的电脑」当作身份：
+ *  1. 先快速探测已保存地址（baseUrl + 候选地址），能连上就不广播；
+ *  2. 连不上就发 UDP 局域网发现，用配对令牌在发现的电脑里核对身份
+ *     （先试当前配对，再试最近配对过的其它电脑），找到就写回新地址。
+ * 手机 App 启动、电脑换 IP、Wi-Fi 切换后都能靠这一步自动恢复。
  */
 object GatewayResolver {
 
@@ -31,7 +31,7 @@ object GatewayResolver {
         /** 正在连接保存的地址。 */
         data object Connecting : Stage
 
-        /** 保存的地址都不可用，正在局域网里重新发现电脑。 */
+        /** 保存的地址都不可用，正在局域网里搜索配对过的电脑。 */
         data object Discovering : Stage
 
         /** 正在尝试某个候选地址。 */
@@ -42,8 +42,8 @@ object GatewayResolver {
     sealed interface Result {
         /**
          * 找到可用网关。
-         * @param config 可用的配对配置（[PairingConfig.baseUrl] 已修正）
-         * @param changed 地址是否与保存的不同（需要写回 DataStore）
+         * @param config 可用的配对配置（地址/令牌/电脑名已修正）
+         * @param changed 地址或配对的电脑是否与当前不同（需要写回 DataStore）
          * @param discoveryUsed 是否借助局域网发现才连上
          */
         data class Ready(
@@ -55,8 +55,8 @@ object GatewayResolver {
         /**
          * 所有地址都不可用。
          * @param kind 失败类型
-         * @param triedUrls 已尝试的地址（诊断日志 / 详情用）
-         * @param discoveredHosts 局域网里发现的电脑名（可为空）
+         * @param triedUrls 已尝试的地址（诊断日志用）
+         * @param discoveredHosts 局域网里发现但没连上的电脑名（可为空）
          */
         data class Failed(
             val kind: FailureKind,
@@ -69,9 +69,14 @@ object GatewayResolver {
     private const val PROBE_CONNECT_TIMEOUT_MS = 1_500
     private const val PROBE_READ_TIMEOUT_MS = 2_000
 
-    /** 最多尝试几个保存的地址 / 发现出来的地址。 */
+    /** 最多尝试几个保存的地址。 */
     private const val MAX_SAVED_PROBES = 3
-    private const val MAX_DISCOVERED_PROBES = 3
+
+    /** 单次解析最多发几个探测请求（地址 × 令牌），避免网络异常时长时间卡住。 */
+    private const val MAX_TOTAL_PROBES = 8
+
+    /** 最多用几份配对（当前 + 最近配对）的令牌去核对发现的电脑。 */
+    private const val MAX_TOKENS = 3
 
     /** 写回时最多保留几个候选地址。 */
     private const val MAX_SAVED_CANDIDATES = 4
@@ -83,7 +88,8 @@ object GatewayResolver {
     /**
      * 解析可用网关。
      *
-     * @param saved 已保存的配对信息（地址可能已失效）
+     * @param saved 当前保存的配对（地址可能已失效）
+     * @param knownPairings 其它「配对过的电脑」（最近配对列表）；用它们的令牌核对发现的电脑
      * @param discover 局域网发现（UDP）；默认什么都不做，方便单测注入
      * @param probe 地址探测；默认走真实 HTTP（/api/v1/health + /api/v1/server）
      * @param onStage 阶段回调（在调用方线程执行；跨线程调用请自行切线程）
@@ -91,11 +97,14 @@ object GatewayResolver {
      */
     suspend fun resolve(
         saved: PairingConfig,
+        knownPairings: List<PairingConfig> = emptyList(),
         discover: suspend () -> List<DiscoveredGateway> = { emptyList() },
         probe: (url: String, token: String) -> Probe = ::probeHttp,
         onStage: (Stage) -> Unit = {},
     ): Result = coroutineScope {
-        val tried = linkedSetOf<String>()
+        val probed = linkedSetOf<String>() // "url|token"，同一组合只试一次
+        val triedUrls = linkedSetOf<String>()
+        var attempts = 0
         var unauthorized = false
         var protocolMismatch = false
         var discoveredUrls: List<String> = emptyList()
@@ -103,15 +112,21 @@ object GatewayResolver {
         var discoveryUsed = false
         var workingUrl: String? = null
         var workingHost: String? = null
+        var matched: PairingConfig? = null
 
-        /** 探测一个地址；返回 true 表示它可用。 */
-        suspend fun tryProbe(url: String, announce: Boolean): Boolean {
-            if (url.isBlank() || !tried.add(url)) return false
-            if (announce) onStage(Stage.Trying(url))
-            when (val outcome = probe(url, saved.token)) {
+        /** 用指定配对去探测一个地址；返回 true 表示它可用。 */
+        suspend fun tryProbe(url: String, pairing: PairingConfig, announce: Boolean): Boolean {
+            if (url.isBlank()) return false
+            val key = "$url|${pairing.token}"
+            if (!probed.add(key)) return false
+            if (attempts >= MAX_TOTAL_PROBES) return false
+            attempts++
+            if (triedUrls.add(url) && announce) onStage(Stage.Trying(url))
+            when (val outcome = probe(url, pairing.token)) {
                 is Probe.Ok -> {
                     workingUrl = url
                     workingHost = outcome.hostName
+                    matched = pairing
                     return true
                 }
 
@@ -129,7 +144,7 @@ object GatewayResolver {
         val savedUrls = saved.orderedUrls().take(MAX_SAVED_PROBES)
         for ((index, url) in savedUrls.withIndex()) {
             // 第一个地址沿用「正在连接电脑…」，后续地址显示具体地址。
-            if (tryProbe(url, announce = index > 0)) break
+            if (tryProbe(url, saved, announce = index > 0)) break
         }
 
         if (workingUrl == null) {
@@ -144,29 +159,38 @@ object GatewayResolver {
                 gateway.hostName.ifBlank { gateway.urls.firstOrNull() ?: "" }.ifBlank { null }
             }.distinct()
             discoveredUrls = found.flatMap { it.urls }.distinct()
-            var attempts = 0
+            // 第一轮：用当前配对的令牌核对所有发现的地址（只有一台电脑时一步就中）。
             for (url in discoveredUrls) {
-                if (attempts >= MAX_DISCOVERED_PROBES) break
-                if (tried.contains(url)) continue
-                attempts++
-                if (tryProbe(url, announce = true)) break
+                if (tryProbe(url, saved, announce = true)) break
+            }
+            // 第二轮：换用最近配对过的其它电脑的令牌（家里/公司多台电脑都配对过的情况）。
+            if (workingUrl == null) {
+                for (pairing in tokenPairings(saved, knownPairings).drop(1)) {
+                    for (url in discoveredUrls) {
+                        if (tryProbe(url, pairing, announce = false)) break
+                    }
+                    if (workingUrl != null) break
+                }
             }
         }
 
         val usableUrl = workingUrl
-        if (usableUrl != null) {
+        val base = matched
+        if (usableUrl != null && base != null) {
             val candidates = buildList {
-                for (url in saved.orderedUrls()) if (url != usableUrl) add(url)
+                for (pairing in listOf(saved) + knownPairings) {
+                    for (url in pairing.orderedUrls()) if (url != usableUrl) add(url)
+                }
                 for (url in discoveredUrls) if (url != usableUrl) add(url)
             }.filter { it.isNotBlank() }.distinct().take(MAX_SAVED_CANDIDATES)
             return@coroutineScope Result.Ready(
-                config = saved.copy(
+                config = base.copy(
                     baseUrl = usableUrl,
-                    hostName = workingHost ?: saved.hostName,
+                    hostName = workingHost ?: base.hostName,
                     candidateUrls = candidates,
                     lastUsedAt = System.currentTimeMillis(),
                 ),
-                changed = usableUrl != saved.baseUrl,
+                changed = usableUrl != saved.baseUrl || base.token != saved.token,
                 discoveryUsed = discoveryUsed,
             )
         }
@@ -179,9 +203,26 @@ object GatewayResolver {
         }
         Result.Failed(
             kind = kind,
-            triedUrls = tried.toList(),
+            triedUrls = triedUrls.toList(),
             discoveredHosts = discoveredHosts,
         )
+    }
+
+    /**
+     * 用来核对发现到的电脑的配对列表：当前配对在前，其余按「最近配对」顺序，同令牌去重。
+     *
+     * @param saved 当前配对
+     * @param knownPairings 其它配对过的电脑
+     * @returns 最多 [MAX_TOKENS] 份配对
+     */
+    fun tokenPairings(saved: PairingConfig, knownPairings: List<PairingConfig>): List<PairingConfig> = buildList {
+        add(saved)
+        for (pairing in knownPairings) {
+            if (pairing.token.isBlank()) continue
+            if (any { it.token == pairing.token }) continue
+            add(pairing)
+            if (size >= MAX_TOKENS) break
+        }
     }
 
     /** 真实 HTTP 探测：health 判断地址可达，server 校验令牌（401 → 配对失效）。 */

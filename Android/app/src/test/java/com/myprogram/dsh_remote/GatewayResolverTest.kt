@@ -16,9 +16,13 @@ import org.junit.Test
  */
 class GatewayResolverTest {
 
-    private fun pairing(baseUrl: String, candidates: List<String> = emptyList()) = PairingConfig(
+    private fun pairing(
+        baseUrl: String,
+        token: String = "tok",
+        candidates: List<String> = emptyList(),
+    ) = PairingConfig(
         baseUrl = baseUrl,
-        token = "tok",
+        token = token,
         deviceId = "dev",
         deviceName = "phone",
         candidateUrls = candidates,
@@ -160,5 +164,74 @@ class GatewayResolverTest {
     fun formatsAddressForUi() {
         assertEquals("192.168.0.133:8765", GatewayResolver.addressLabel("http://192.168.0.133:8765"))
         assertEquals("192.168.0.133:8765", GatewayResolver.addressLabel("http://192.168.0.133:8765/"))
+    }
+
+    @Test
+    fun connectsToRecentlyPairedComputerAfterIpChange() = runBlocking {
+        // 当前配对的电脑不在线；但另一台「配对过的电脑」换了 IP 在局域网里。
+        val active = pairing("http://192.168.2.20:8765", token = "tokA")
+        val other = pairing("http://192.168.2.30:8765", token = "tokB")
+        val current = "http://192.168.0.133:8765"
+        val result = GatewayResolver.resolve(
+            saved = active,
+            knownPairings = listOf(other),
+            discover = { listOf(DiscoveredGateway("Lenovo", listOf(current))) },
+            probe = { url, token ->
+                if (url == current && token == "tokB") {
+                    GatewayResolver.Probe.Ok("Lenovo")
+                } else {
+                    GatewayResolver.Probe.Failed(GatewayResolver.FailureKind.Unreachable)
+                }
+            },
+        )
+        assertTrue(result is GatewayResolver.Result.Ready)
+        result as GatewayResolver.Result.Ready
+        assertEquals(current, result.config.baseUrl)
+        assertEquals("tokB", result.config.token)
+        assertEquals("Lenovo", result.config.hostName)
+        assertTrue(result.changed)
+        assertTrue(result.discoveryUsed)
+    }
+
+    @Test
+    fun prefersActivePairingTokenWhenSeveralPairingsAreKnown() = runBlocking {
+        val active = pairing("http://192.168.2.20:8765", token = "tokA")
+        val other = pairing("http://192.168.2.30:8765", token = "tokB")
+        val current = "http://192.168.0.133:8765"
+        val result = GatewayResolver.resolve(
+            saved = active,
+            knownPairings = listOf(other),
+            discover = { listOf(DiscoveredGateway("Lenovo", listOf(current))) },
+            probe = { url, _ ->
+                if (url == current) {
+                    GatewayResolver.Probe.Ok("Lenovo")
+                } else {
+                    GatewayResolver.Probe.Failed(GatewayResolver.FailureKind.Unreachable)
+                }
+            },
+        )
+        assertTrue(result is GatewayResolver.Result.Ready)
+        result as GatewayResolver.Result.Ready
+        // 两台电脑都能连时优先当前配对，不会莫名切到另一台。
+        assertEquals("tokA", result.config.token)
+        assertEquals(current, result.config.baseUrl)
+    }
+
+    @Test
+    fun reportsUnauthorizedWhenNoKnownPairingMatchesDiscoveredComputer() = runBlocking {
+        val active = pairing("http://192.168.2.20:8765", token = "tokA")
+        val other = pairing("http://192.168.2.30:8765", token = "tokB")
+        val result = GatewayResolver.resolve(
+            saved = active,
+            knownPairings = listOf(other),
+            discover = {
+                listOf(DiscoveredGateway("SomeOtherPc", listOf("http://192.168.0.133:8765")))
+            },
+            probe = { _, _ -> GatewayResolver.Probe.Failed(GatewayResolver.FailureKind.Unauthorized) },
+        )
+        assertTrue(result is GatewayResolver.Result.Failed)
+        result as GatewayResolver.Result.Failed
+        assertEquals(GatewayResolver.FailureKind.Unauthorized, result.kind)
+        assertEquals(listOf("SomeOtherPc"), result.discoveredHosts)
     }
 }

@@ -356,3 +356,44 @@
 - `host-selftest` 集成非写 33/34：`sessions list` 的 preview 断言被实时 DSH 会话的 Markdown 预览触发（`##` / 表格 / `**` 已出现在 `lastPreview`），不是本轮代码回归；下一轮可在 host 侧把 preview 纯文本化。
 - 真实手机上的连接页 / 重连条外观仅由 Compose 代码与自动化逻辑测试保障，待用户下次打开 App 时目视确认。
 - 排障时对真机安装过调试版；解析地址用的 UDP 广播与 HTTP 探测和配对页使用同一套网络权限。
+
+## 地址无关连接：局域网直接搜索配对过的电脑（App 1.4，2026-12-06）
+
+上一轮已经做到「保存地址连不上时 UDP 重新发现」；本轮把「配对过的电脑」当作身份，不再依赖保存的 IP：
+
+| 改动 | 说明 | 文件 |
+|---|---|---|
+| 多配对身份核对 | 发现的网关逐个用配对令牌校验：先试**当前配对**，不匹配再试**最近配对过的其它电脑**的令牌；命中即连上（多台电脑场景不会再卡在旧 PC 上） | `GatewayResolver.kt`（`knownPairings` / `tokenPairings`） |
+| 快速发现 | `LanDiscovery.discover` 增加 `graceAfterFirstReplyMs`：收到第一台电脑回复后再给 600ms 宽限就返回，电脑换 IP 后不用干等满 1.6–2.2s | `LanDiscovery.kt` |
+| 网络切换即重连 | 注册 `ConnectivityManager` 默认网络回调（3s 去抖），Wi-Fi 切换/重连后 Web 页立即重新确认地址，不等 20s 健康检查 | `MainActivity.kt`、`WebScreen.kt` |
+| 连接提示 | 自动连到另一台配对过的电脑时提示「已连接到 <电脑名>（<地址>）」，同机换地址仍是「已自动连接到 <地址>」 | `MainActivity.kt`、`strings.xml` |
+
+### 真机验证（Xiaomi 25060RK16C，无线 adb 192.168.0.122:5555）
+
+设备上 App 的保存地址仍是旧网段 `http://192.168.2.20:8765`（电脑实际 `192.168.0.133`），用设备端 instrumented test 跑真实解析（不需要把 App 切到前台）：
+
+```text
+I System.out: resolve saved=http://192.168.2.20:8765
+  result=Ready(config=PairingConfig(baseUrl=http://192.168.0.133:8765, token=5d4b…
+  hostName=Lenovo, candidateUrls=[http://192.168.2.20:8765]), changed=true,
+  discoveryUsed=true) elapsed=2259ms
+OK (1 test)
+```
+
+- 旧地址探测失败后自动 UDP 发现新地址，令牌核对通过，`changed=true`（地址已更新），2.26s 完成。
+- `LanDiscoveryInstrumentedTest`：`OK (5 tests)`（同网段发现网关）。
+- 单元测试：新增 3 个多配对场景（最近配对过的电脑换 IP / 优先当前配对 / 都没有配对记录时报令牌失效），全量 **46/46** 通过。
+- 本轮未把 App 切到前台（用户正在手机游戏），UI 表现待下次打开确认；核心地址解析链路已在真机进程内验证。
+
+### APK 1.4
+
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 5 / versionName 1.4` |
+| 产物 | `dist/dsh-remote-1.4.0-debug.apk` 13,577,147 B，SHA256 `8FCB8DD7248233EF3B8F78A126782DD9FC3D6549589EC37A097375ED9B877935`（1.0–1.3 保留回滚） |
+| 真机安装 | ✅ 无线 adb `install -r` Success，versionCode 5 / 1.4 已确认 |
+
+### 说明
+
+- 电脑 IP 只是「加速缓存」：能连就直连，连不上就按配对身份在局域网里找，因此 DHCP 换网段、路由器重启、Wi-Fi 换频段都不再需要重新配对。
+- 若局域网里有从未配对过的 DSH 电脑，会显示「找到了电脑，但配对已失效」并提示重新扫码，不会误连到别的电脑上。

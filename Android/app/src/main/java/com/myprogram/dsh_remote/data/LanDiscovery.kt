@@ -40,6 +40,7 @@ object LanDiscovery {
     suspend fun discover(
         context: Context,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        graceAfterFirstReplyMs: Long = 0,
     ): List<DiscoveredGateway> = withContext(Dispatchers.IO) {
         val targets = broadcastTargets(context)
         Log.i(TAG, "discover start targets=${targets.joinToString(",")}")
@@ -66,11 +67,19 @@ object LanDiscovery {
 
             val deadline = SystemClock.elapsedRealtime() + timeoutMs
             var secondSendAt = SystemClock.elapsedRealtime() + 250
+            var firstReplyAt = 0L
             val byHost = LinkedHashMap<String, DiscoveredGateway>()
             val buffer = ByteArray(MAX_PACKET_BYTES)
             while (true) {
                 val now = SystemClock.elapsedRealtime()
-                if (now >= deadline) break
+                // 连接门重连时不想等满 1.6s：收到第一个回包后再给一小段宽限就返回，
+                // 既能快速连上，也给同一局域网里其它电脑留出回包时间。
+                val effectiveDeadline = if (firstReplyAt > 0 && graceAfterFirstReplyMs > 0) {
+                    minOf(deadline, firstReplyAt + graceAfterFirstReplyMs)
+                } else {
+                    deadline
+                }
+                if (now >= effectiveDeadline) break
                 if (now >= secondSendAt) {
                     for (target in targets) {
                         runCatching {
@@ -81,7 +90,7 @@ object LanDiscovery {
                     }
                     secondSendAt = Long.MAX_VALUE
                 }
-                socket.soTimeout = (deadline - now).coerceAtMost(300L).toInt().coerceAtLeast(1)
+                socket.soTimeout = (effectiveDeadline - now).coerceAtMost(300L).toInt().coerceAtLeast(1)
                 val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     socket.receive(packet)
@@ -93,6 +102,7 @@ object LanDiscovery {
                 }
                 val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                 val gateway = parseReply(text) ?: continue
+                if (firstReplyAt == 0L) firstReplyAt = SystemClock.elapsedRealtime()
                 val key = gateway.hostName.ifBlank { gateway.urls.firstOrNull() ?: "?" }
                 val previous = byHost[key]
                 byHost[key] = if (previous == null) {

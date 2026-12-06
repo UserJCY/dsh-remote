@@ -5,6 +5,8 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -92,6 +94,12 @@ class MainActivity : ComponentActivity(), BridgeHost {
 
         /** 局域网 UDP 发现等待时长（连接门重新发现电脑时用）。 */
         private const val DISCOVERY_TIMEOUT_MS = 2_200L
+
+        /** 发现到第一台电脑后再多等一会，兼顾「连得快」和「收齐同网段的其它电脑」。 */
+        private const val DISCOVERY_GRACE_MS = 600L
+
+        /** 网络切换抖动去抖。 */
+        private const val NETWORK_DEBOUNCE_MS = 3_000L
     }
 
     lateinit var store: PairingStore
@@ -116,6 +124,22 @@ class MainActivity : ComponentActivity(), BridgeHost {
     /** 前台状态：Web 页的重连循环只在可见时运行，退到后台就暂停。 */
     var appResumed: Boolean by mutableStateOf(true)
         private set
+
+    /** 网络变化计数：Wi-Fi 切换/重连后 Web 页据此立即重新确认电脑地址。 */
+    var networkEpoch: Int by mutableStateOf(0)
+        private set
+
+    private var lastNetworkChangeAt = 0L
+    private var networkCallbackPrimed = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            noteNetworkChanged()
+        }
+
+        override fun onLost(network: Network) {
+            noteNetworkChanged()
+        }
+    }
 
     private var deviceNameCache: String = ""
     private var deviceIdCache: String = ""
@@ -160,6 +184,7 @@ class MainActivity : ComponentActivity(), BridgeHost {
         enableEdgeToEdge()
         store = PairingStore(applicationContext)
         bridge = DshRemoteBridge(applicationContext, this)
+        registerNetworkCallback()
 
         intent?.getStringExtra(EXTRA_SESSION_ID)?.let { pendingOpenSessionId = it }
         intent?.getStringExtra(EXTRA_SCREEN)?.let { initialScreenIntent = it }
@@ -219,6 +244,38 @@ class MainActivity : ComponentActivity(), BridgeHost {
     override fun onPause() {
         super.onPause()
         appResumed = false
+    }
+
+    override fun onDestroy() {
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
+        }
+        super.onDestroy()
+    }
+
+    /** 监听 Wi-Fi/移动网络切换：地址可能随网络一起变，让 Web 页立刻重新确认。 */
+    private fun registerNetworkCallback() {
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
+            Log.i(TAG, "network callback registered")
+        }.onFailure {
+            Log.w(TAG, "network callback unavailable: ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    /** 去抖后通知 Web 页网络变了（避免信号强弱/短暂抖动触发重复探测）。 */
+    private fun noteNetworkChanged() {
+        val now = SystemClock.elapsedRealtime()
+        // 注册回调时会立刻回调一次当前网络：那只是基线，不算「网络变了」。
+        if (!networkCallbackPrimed) {
+            networkCallbackPrimed = true
+            lastNetworkChangeAt = now
+            return
+        }
+        if (now - lastNetworkChangeAt < NETWORK_DEBOUNCE_MS) return
+        lastNetworkChangeAt = now
+        Log.i(TAG, "network changed")
+        runOnUiThread { networkEpoch += 1 }
     }
 
     // ---- Compose 内容 ----
@@ -397,10 +454,21 @@ class MainActivity : ComponentActivity(), BridgeHost {
         saved: PairingConfig,
         onStage: (GatewayResolver.Stage) -> Unit,
     ): GatewayResolver.Result {
+        // 最近配对过的其它电脑：电脑换 IP / 换机时，用它们的令牌在发现的网关里核对身份。
+        val recent = runCatching {
+            store.recent().filter { it.token != saved.token }.take(3)
+        }.getOrDefault(emptyList())
         val result = withContext(Dispatchers.IO) {
             GatewayResolver.resolve(
                 saved = saved,
-                discover = { LanDiscovery.discover(applicationContext, DISCOVERY_TIMEOUT_MS) },
+                knownPairings = recent,
+                discover = {
+                    LanDiscovery.discover(
+                        applicationContext,
+                        DISCOVERY_TIMEOUT_MS,
+                        DISCOVERY_GRACE_MS,
+                    )
+                },
                 onStage = { stage -> runOnUiThread { onStage(stage) } },
             )
         }
@@ -412,6 +480,7 @@ class MainActivity : ComponentActivity(), BridgeHost {
 
     /** 采纳重新发现到的地址：写回存储、更新配对信息、让后台通知服务重连。 */
     private suspend fun adoptGateway(cfg: PairingConfig) {
+        val previous = config
         // 调用方（Web 页）可能因 config 变化在同一帧被取消重建：写盘用 NonCancellable 保证地址一定落盘。
         withContext(NonCancellable) { store.saveActive(cfg) }
         deviceIdCache = cfg.deviceId
@@ -421,17 +490,19 @@ class MainActivity : ComponentActivity(), BridgeHost {
         Log.i(
             TAG,
             "gateway adopted base=${cfg.baseUrl} host=${cfg.hostName ?: "-"} " +
-                "candidates=${cfg.candidateUrls.size}",
+                "candidates=${cfg.candidateUrls.size} tokenChanged=${previous?.token != cfg.token}",
         )
         // 后台通知服务可能还挂在旧地址上，重启一次让它立刻改用新地址。
         runCatching { NotificationWatchService.stop(this@MainActivity) }
         watchRunning = false
         maybeStartWatch()
-        Toast.makeText(
-            this@MainActivity,
-            getString(R.string.gate_adopted, GatewayResolver.addressLabel(cfg.baseUrl)),
-            Toast.LENGTH_SHORT,
-        ).show()
+        val address = GatewayResolver.addressLabel(cfg.baseUrl)
+        val message = if (previous != null && previous.token != cfg.token) {
+            getString(R.string.gate_adopted_computer, cfg.hostName ?: address, address)
+        } else {
+            getString(R.string.gate_adopted, address)
+        }
+        Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
     }
 
     fun disconnectPairing() {

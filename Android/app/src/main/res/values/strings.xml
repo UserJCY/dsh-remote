@@ -67,6 +67,7 @@
     <string name="gate_trying">正在连接 %1$s…</string>
     <string name="gate_reconnecting">网络已断开，正在重新连接…</string>
     <string name="gate_adopted">已自动连接到 %1$s</string>
+    <string name="gate_adopted_computer">已连接到 %1$s（%2$s）</string>
     <string name="gate_auto_retry">正在自动重试…</string>
     <string name="gate_auto_retry_in">%1$d 秒后自动重试…</string>
     <string name="gate_fail_unreachable">电脑没有响应。确认电脑已开机、DSH 正在运行，手机和电脑连在同一个 Wi-Fi。</string>

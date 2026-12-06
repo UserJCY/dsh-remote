@@ -207,6 +207,15 @@ fun WebScreen(
         }
     }
 
+    // ---- 网络切换（Wi-Fi 换网/重连）：地址可能跟着变，立刻重新确认，不等健康检查 ----
+    LaunchedEffect(activity.networkEpoch) {
+        if (activity.networkEpoch == 0) return@LaunchedEffect
+        val ready = gate as? Gate.Ready ?: return@LaunchedEffect
+        Log.i(TAG, "network changed (epoch=${activity.networkEpoch}), re-resolving ${ready.config.baseUrl}")
+        gate = Gate.Checking(null, reconnect = true)
+        attemptNo += 1
+    }
+
     // ---- 通知权限 / 后台通知 ----
     LaunchedEffect(webConfig) {
         if (webConfig != null) activity.requestNotificationsPermissionIfNeeded()
