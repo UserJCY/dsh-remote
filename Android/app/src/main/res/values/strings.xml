@@ -60,6 +60,24 @@
     <string name="web_unauthorized_text">令牌可能已在电脑上重新生成，请重新扫码配对。</string>
     <string name="web_retry">重试</string>
     <string name="web_repair">重新配对</string>
+
+    <!-- 连接门（启动 / 断线重连） -->
+    <string name="gate_connecting">正在连接电脑…</string>
+    <string name="gate_discovering">正在查找电脑…</string>
+    <string name="gate_trying">正在连接 %1$s…</string>
+    <string name="gate_reconnecting">网络已断开，正在重新连接…</string>
+    <string name="gate_adopted">已自动连接到 %1$s</string>
+    <string name="gate_auto_retry">正在自动重试…</string>
+    <string name="gate_auto_retry_in">%1$d 秒后自动重试…</string>
+    <string name="gate_fail_unreachable">电脑没有响应。确认电脑已开机、DSH 正在运行，手机和电脑连在同一个 Wi-Fi。</string>
+    <string name="gate_fail_not_found">局域网里没找到电脑。确认手机和电脑连在同一个 Wi-Fi，并且电脑上的 DSH 正在运行。</string>
+    <string name="gate_fail_unauthorized">找到了电脑，但配对已失效。请在电脑的「手机访问」面板重新扫码。</string>
+    <string name="gate_fail_protocol">电脑端插件版本不兼容，请更新电脑上的 DSH 远程插件。</string>
+    <string name="web_page_failed_title">页面没能加载</string>
+    <string name="web_page_failed_text">页面加载失败了，点重试重新加载。</string>
+    <string name="web_page_slow_text">页面加载太慢，可能已经卡住。点重试重新加载。</string>
+    <string name="web_page_crashed_title">页面已停止</string>
+    <string name="web_page_crashed_text">网页渲染进程异常退出了，点重试重新加载页面。</string>
     <string name="web_image_title">图片</string>
     <string name="web_link_title">链接</string>
     <string name="web_save_image">保存图片</string>

@@ -43,7 +43,7 @@ import { guessMime, truncateText } from './transcript.js'
 export const PROTOCOL_VERSION = 1
 
 /** Plugin version shown to clients (kept in sync with package.json). */
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.2.2'
 
 /** Cookie carrying the browser-session token for the mobile web UI. */
 const TOKEN_COOKIE = 'dsh_remote_token'

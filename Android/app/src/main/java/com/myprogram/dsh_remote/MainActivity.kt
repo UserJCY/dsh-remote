@@ -49,6 +49,8 @@ import com.myprogram.dsh_remote.data.DownloadTooLargeException
 import com.myprogram.dsh_remote.data.FileDownloader
 import com.myprogram.dsh_remote.data.GatewayConnector
 import com.myprogram.dsh_remote.data.GatewayException
+import com.myprogram.dsh_remote.data.GatewayResolver
+import com.myprogram.dsh_remote.data.LanDiscovery
 import com.myprogram.dsh_remote.data.PairingConfig
 import com.myprogram.dsh_remote.data.PairingParser
 import com.myprogram.dsh_remote.data.PairingStore
@@ -66,6 +68,7 @@ import com.myprogram.dsh_remote.util.PickFilesContract
 import com.myprogram.dsh_remote.util.PickFilesInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -86,6 +89,9 @@ class MainActivity : ComponentActivity(), BridgeHost {
         const val EXTRA_SCREEN = "com.myprogram.dsh_remote.extra.SCREEN"
         const val ACTION_OPEN_PAIRING = "com.myprogram.dsh_remote.action.OPEN_PAIRING"
         const val SCREEN_PAIRING = "pairing"
+
+        /** 局域网 UDP 发现等待时长（连接门重新发现电脑时用）。 */
+        private const val DISCOVERY_TIMEOUT_MS = 2_200L
     }
 
     lateinit var store: PairingStore
@@ -105,6 +111,10 @@ class MainActivity : ComponentActivity(), BridgeHost {
     var pickSourceRequest: PickSourceRequest? by mutableStateOf(null)
         private set
     var pendingOpenSessionId: String? by mutableStateOf(null)
+        private set
+
+    /** 前台状态：Web 页的重连循环只在可见时运行，退到后台就暂停。 */
+    var appResumed: Boolean by mutableStateOf(true)
         private set
 
     private var deviceNameCache: String = ""
@@ -201,8 +211,14 @@ class MainActivity : ComponentActivity(), BridgeHost {
 
     override fun onResume() {
         super.onResume()
+        appResumed = true
         watchRunning = NotificationWatchService.isRunning
         lifecycleScope.launch { notificationsEnabled = store.notificationsEnabled() }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        appResumed = false
     }
 
     // ---- Compose 内容 ----
@@ -363,6 +379,59 @@ class MainActivity : ComponentActivity(), BridgeHost {
         screen = Screen.Web(cfg)
         Log.i(TAG, "paired hostName=${cfg.hostName ?: "-"} base=${cfg.baseUrl} device=${cfg.deviceName}")
         maybeStartWatch()
+    }
+
+    // ---- 网关解析 / 断线重连 ----
+
+    /**
+     * 解析「现在能用的」网关地址（Web 页连接门调用）。
+     *
+     * 保存的地址可能因电脑 DHCP 变化而失效：先用保存地址探测，失败后 UDP 重新发现。
+     * 找到新地址会写回 DataStore 并通知后台通知服务重连。
+     *
+     * @param saved 已保存的配对信息
+     * @param onStage 连接阶段回调（已在主线程执行）
+     * @returns 可用网关或失败原因
+     */
+    suspend fun resolveGateway(
+        saved: PairingConfig,
+        onStage: (GatewayResolver.Stage) -> Unit,
+    ): GatewayResolver.Result {
+        val result = withContext(Dispatchers.IO) {
+            GatewayResolver.resolve(
+                saved = saved,
+                discover = { LanDiscovery.discover(applicationContext, DISCOVERY_TIMEOUT_MS) },
+                onStage = { stage -> runOnUiThread { onStage(stage) } },
+            )
+        }
+        if (result is GatewayResolver.Result.Ready && result.changed) {
+            adoptGateway(result.config)
+        }
+        return result
+    }
+
+    /** 采纳重新发现到的地址：写回存储、更新配对信息、让后台通知服务重连。 */
+    private suspend fun adoptGateway(cfg: PairingConfig) {
+        // 调用方（Web 页）可能因 config 变化在同一帧被取消重建：写盘用 NonCancellable 保证地址一定落盘。
+        withContext(NonCancellable) { store.saveActive(cfg) }
+        deviceIdCache = cfg.deviceId
+        deviceNameCache = cfg.deviceName
+        config = cfg
+        screen = Screen.Web(cfg)
+        Log.i(
+            TAG,
+            "gateway adopted base=${cfg.baseUrl} host=${cfg.hostName ?: "-"} " +
+                "candidates=${cfg.candidateUrls.size}",
+        )
+        // 后台通知服务可能还挂在旧地址上，重启一次让它立刻改用新地址。
+        runCatching { NotificationWatchService.stop(this@MainActivity) }
+        watchRunning = false
+        maybeStartWatch()
+        Toast.makeText(
+            this@MainActivity,
+            getString(R.string.gate_adopted, GatewayResolver.addressLabel(cfg.baseUrl)),
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 
     fun disconnectPairing() {

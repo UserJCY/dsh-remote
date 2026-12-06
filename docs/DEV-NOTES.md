@@ -105,6 +105,17 @@ cd D:\Programs\dsh-remote\Android
 # APK: Android\app\build\outputs\apk\debug\app-debug.apk
 adb install -r <apk>
 ```
+
+真机上的设备端测试（不会把 App 切到前台，可覆盖 UDP 发现这类需要真实网络权限的逻辑）：
+
+```powershell
+.\gradlew.bat assembleDebugAndroidTest --console=plain
+adb install -r app\build\outputs\apk\androidTest\debug\app-debug-androidTest.apk
+# requireGateway=1 才跑「局域网里必须发现电脑」的用例（其它环境默认跳过）
+adb shell am instrument -w -e requireGateway 1 `
+  -e class com.myprogram.dsh_remote.LanDiscoveryInstrumentedTest `
+  com.myprogram.dsh_remote.test/androidx.test.runner.AndroidJUnitRunner
+```
 真机需要用户连接并允许 USB 调试。局域网地址：`adb shell ip route` 或看 DSH 面板二维码。
 
 ## 6. 协作规则（写作用域）
@@ -129,3 +140,7 @@ adb install -r <apk>
 - `cordis_inspect_query` 带 `input` 参数在本 harness 会报错，查询目录类方法要省略 input。
 - PowerShell 里的 `ConvertFrom-Json` 对 UTF-8 文件偶尔误判编码，校验 JSON 用 `node -e "JSON.parse(fs.readFileSync(...))"` 更可靠。
 - **不要用 PowerShell `Get-Content -Raw | ... | Set-Content` 批量改 UTF-8 文档**（本机 PS 默认编码会把中文写成乱码/双重编码；改文档一律用编辑工具或 node 读写）。
+- **Gradle 必须用 Android Studio 的 JBR**：`services.gradle.org` 在这台机器上常被墙（wrapper 下载卡在 0 字节 `.part`），而 `gradlew.bat` 的 launcher 默认还是 Java 8、daemon 会去 foojay 下 JDK21。构建前固定 `$env:JAVA_HOME='F:\Program Files\Android Studio\jbr'`（JDK 21）；wrapper dist 已手动补到 `%USERPROFILE%\.gradle\wrapper\dists\gradle-9.4.1-bin\arn2x92ynaizyzdaamcbpbhtj`。
+- **真机黑屏排查顺序**（2026-12 起）：① `adb logcat -d | findstr DshRemote`，看 `startup paired=true base=…` 是否等于电脑当前 IP（`Get-NetIPAddress`/`/api/v1/health`）；② `adb forward tcp:9333 localabstract:webview_devtools_remote_<pid>` 后 `curl http://127.0.0.1:9333/json/list`，若 title=「网页无法打开」就是主文档加载失败（旧版此时没有任何原生 UI，整片黑）；③ UDP 发现可用性：向 `255.255.255.255:8766` 发 ASCII `DSH-REMOTE-DISCOVER/1`，正常回 `{"urls":["http://<电脑IP>:8765"]}`。
+- **连接门约定（App 1.3+）**：`WebScreen` 不允许绕过 `Gate` 直接 `loadUrl`——WebView 只在 `/api/v1/health` + `/api/v1/server` 探测成功后创建；手机页面 boot 结束必须置 `window.__dshRemoteReady=true`，否则原生 15s 看门狗会判定「没渲染出来」并覆盖错误页。
+- `tools/mock-gateway.mjs` 端口被占用会自动顺延（8787 → 8788），`cdp-probe` 的 URL 要跟着改；后台起的 mock 记得停。

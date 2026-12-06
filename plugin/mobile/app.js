@@ -1721,6 +1721,14 @@ function loadSessionNetwork(id, epoch) {
 
 /** @returns {Promise<void>} 完成 */
 async function boot() {
+  // 原生外壳的页面看门狗与现场诊断会读这几个字段：启动阶段 + 是否已渲染。
+  window.__dshRemoteReady = false
+  window.__dshRemoteBoot = { startedAt: Date.now(), phase: 'starting' }
+  const bootPhase = (phase) => {
+    if (window.__dshRemoteBoot && typeof window.__dshRemoteBoot === 'object') {
+      window.__dshRemoteBoot.phase = phase
+    }
+  }
   captureTokenFromUrl(location.href)
   api.token = readToken()
   initPreview({ api, showToast })
@@ -1757,6 +1765,7 @@ async function boot() {
   state.notificationWatchRunning = bridge.isNotificationWatchRunning()
 
   try {
+    bootPhase('cache')
     const [cachedServer, cachedSessions] = await Promise.all([
       cache.readCachedServer(),
       cache.readCachedSessions(),
@@ -1789,6 +1798,7 @@ async function boot() {
   }
 
   applyAppHeight()
+  bootPhase('render')
   render()
   bindGlobalEvents()
   startNetwork()
@@ -1805,6 +1815,9 @@ async function boot() {
   startNotificationWatch()
   // 只有真 App（原生桥）才登记配对设备，浏览器预览不污染桌面面板设备列表。
   if (state.native === true) api.registerDevice().catch(() => {})
+  // 首屏已经画出来：原生外壳的页面看门狗据此确认加载完成。
+  window.__dshRemoteReady = true
+  bootPhase('ready')
 }
 
 /** @returns {void} 启动网络（SSE + 兜底轮询） */
@@ -3220,5 +3233,11 @@ function isCurrentSession(id) {
 
 boot().catch((error) => {
   console.error('[dsh-remote] boot failed', error)
-  appEl.innerHTML = '<div class="boot boot-error"><h1>DSH 远程</h1><p>页面加载失败。</p><button class="btn btn-primary" onclick="location.reload()">重试</button></div>'
+  // 原生外壳的页面看门狗 / 诊断脚本据此判断启动是否完成。
+  window.__dshRemoteReady = false
+  if (window.__dshRemoteBoot && typeof window.__dshRemoteBoot === 'object') {
+    window.__dshRemoteBoot.phase = 'failed'
+    window.__dshRemoteBoot.error = error instanceof Error ? error.message : String(error)
+  }
+  appEl.innerHTML = '<div class="boot boot-error"><h1>DSH 远程</h1><p>页面加载失败，点重试重新加载。</p><button class="btn btn-primary" onclick="location.reload()">重试</button></div>'
 })

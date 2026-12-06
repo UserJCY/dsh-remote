@@ -294,5 +294,65 @@
 - 真实 Host `GET /composer` 失败降级仍为 mock 500 模拟。
 - 验证期间对手机 App 执行过 force-stop/重新启动与 APK 覆盖安装；配对信息与登录状态保留。
 
+## 真机黑屏修复轮（0.2.2 / App 1.3，2026-12-06，Xiaomi 25060RK16C / Android 16 / WebView Chrome 158）
 
+用户再次反馈「手机 App 里什么也没有、刷不出来」，并要求根治（此前多次出现）。本轮定位为**保存的电脑地址过期 + 连不上时没有任何兜底 UI**，修复放在 Android 原生外壳（连接门 + 自动重新发现 + 黑屏看门狗）。
 
+### 1. 根因
+
+| 项 | 结论 | 证据 |
+|---|---|---|
+| 现象 | 打开 App 后状态栏以下整片黑，无内容、无提示 | 用户截图；本轮在真机复现 |
+| 直接原因 | 配对时保存的是旧地址 `http://192.168.2.20:8765`（当时电脑在 192.168.2.x 网段）；现在电脑 WLAN 已变为 `192.168.0.133`、手机 `192.168.0.122`（192.168.0.x） | `adb logcat`：`DshRemote: startup paired=true base=http://192.168.2.20:8765` → `DshRemoteWeb: load http://192.168.2.20:8765/m/` → 62ms 后 `page finish`，**没有 page error 回调** |
+| WebView 状态 | WebView 停在错误页（标题「网页无法打开」，URL 仍是旧地址），Compose 外壳没有覆盖层，所以看上去是一整块黑 | `adb forward tcp:9333 localabstract:webview_devtools_remote_<pid>` + `GET /json/list`：title=网页无法打开，url=http://192.168.2.20:8765/m/ |
+| 为什么发现不了 | 旧版只在配对页「搜索局域网」里用 UDP 发现；主界面直接拿保存地址加载 WebView，地址失效后不会重新发现 | 旧版 `WebScreen.kt`：`LaunchedEffect(config.baseUrl)` 直接 `loadUrl(buildLoadUrl(config))` |
+| 网络本身正常 | 电脑本机 `GET /api/v1/health` 200；向 `255.255.255.255:8766` 发 `DSH-REMOTE-DISCOVER/1` 收到 `{"urls":["http://192.168.0.133:8765"],"version":"0.2.2"}` | 本轮命令记录 |
+
+### 2. 修复内容
+
+| 层 | 改动 | 文件 |
+|---|---|---|
+| 地址解析 | 新增 `GatewayResolver`：先按 `baseUrl + candidateUrls` 逐个探测（`/api/v1/health` 可达 + `/api/v1/server` 校验令牌），全部失败后走 `LanDiscovery` UDP 发现，再校验令牌；成功后返回修正后的 `PairingConfig` | `Android/.../data/GatewayResolver.kt` |
+| 连接门 | WebView **只在网关确认可达后才创建**。检查中整页显示「正在连接电脑… / 正在查找电脑… / 正在连接 <地址>…」；失败显示「连不上电脑」+ 原因 + 每 4 秒自动重试 + 手动重试 / 重新配对 | `Android/.../ui/web/WebScreen.kt`、`ui/web/GateScreen.kt` |
+| 地址写回 | 自动发现到新地址后写回 DataStore、更新 `MainActivity.config`、重启后台通知监听，并 toast「已自动连接到 192.168.0.133:8765」 | `MainActivity.kt`（`resolveGateway` / `adoptGateway`） |
+| 在线健康检查 | 已连上后每 20 秒 `GET /api/v1/health`；断线（电脑换地址 / DSH 重启）自动重新解析，换了地址就用新地址重载页面；期间页面顶部显示「网络已断开，正在重新连接…」条，不打断输入 | `WebScreen.kt` |
+| 黑屏看门狗 | `onPageFinished` 后轮询页面是否真的渲染出内容（`__dshRemoteReady` 或 `#app` 已有子节点且无启动占位），15 秒未渲染 → 整页提示 + 重试；`onRenderProcessGone` 返回 true 并恢复 WebView | `WebScreen.kt` |
+| 启动诊断 | boot 结束置 `window.__dshRemoteReady=true`、`window.__dshRemoteBoot={startedAt,phase}`；启动失败时置 `phase=failed` 并显示可重试错误页 | `plugin/mobile/app.js` |
+
+### 3. 自动化验证
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| Android 单测 | ✅ 43/43（新增 `GatewayResolverTest` 8 个场景：保存地址可用不广播、旧地址失效自动发现、找不到电脑、令牌失效、协议不兼容、候选去重、阶段顺序、地址展示） | `gradlew testDebugUnitTest` BUILD SUCCESSFUL |
+| 页面启动断言 | ✅ | `cdp-probe` 新增常驻断言：`BOOT: {"ready":true,"phase":"ready","bootEl":false}` |
+| 移动端回归 | ✅ | mock 网关：默认布局（html/body/#app 高度非 0、无横向滚动）、`--context-test`、`--composer-test`、`--spinner-test`、`--download-pill-test`、`--composer-degrade-test` 全部通过，console error 0 |
+| 网关自检 | ⚠️ 33/34（集成非写） | 失败项 `sessions list preview is plain text`：当前 DSH 实时会话的 `lastPreview` 已含 Markdown（`##`、表格行、`**`），与本轮改动无关（见「已知」） |
+| 真机 UDP 发现（设备端 instrumented test） | ✅ | 新增 `discoversGatewayOnCurrentLan`，在手机 App 进程内跑 `LanDiscovery.discover`：`am instrument` → `OK (5 tests)`；发现 `http://192.168.0.133:8765`（3s 内） |
+| 真机网络连通性 | ✅ | `adb shell` 里执行 `printf DSH-REMOTE-DISCOVER/1 \| nc -u 192.168.0.133 8766`（手机侧）收到 `{"version":"0.2.2","urls":["http://192.168.0.133:8765"]}` |
+| 插件重载 | ✅ | 版本 0.2.1 → **0.2.2** 重载成功；`/api/v1/health` version=0.2.2，UDP 发现回复 version=0.2.2 |
+
+### 4. APK 1.3
+
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 4 / versionName 1.3`（applicationId / minSdk 26 / targetSdk 36 不变） |
+| 构建 | `gradlew assembleDebug testDebugUnitTest` BUILD SUCCESSFUL |
+| 产物 | `dist/dsh-remote-1.3.0-debug.apk` 13,574,241 B，SHA256 `3060425DA9D196D0EF75D154D2E14A0B8383B189075566A05C2986F389A4DFE2`（1.0/1.1/1.2 保留回滚） |
+| 真机安装 | ✅ `adb -s 192.168.0.122:5555 install -r` Success；versionCode 4 / 1.3 已确认 |
+
+### 5. 真机启动验证（待用户自测）
+
+- 安装后用户正在手机上游戏，选择「玩完再测」，因此本轮**没有把 App 切到前台**，避免打断。
+- 真机已先行验证了最关键的一环：`am instrument` 在 App 进程内做 UDP 发现成功（5/5），并且设备没有切出游戏。
+- 预期（打开 App 时）：
+  1. 先显示「DSH 远程 / 正在连接电脑…」，随后「正在查找电脑…」（保存地址 192.168.2.20 连不上，自动 UDP 发现）；
+  2. 找到 `http://192.168.0.133:8765` 并校验令牌；
+  3. 自动进入会话列表，底部 toast「已自动连接到 192.168.0.133:8765」；
+  4. 若电脑/网关确实不可达，则显示「连不上电脑」+ 每 4 秒自动重试，不再黑屏。
+- 待确认项：以上 1–4 的真机表现；相同逻辑已由桌面无头 Chrome 与单元测试覆盖。
+
+### 6. 已知 / 未验证
+
+- `host-selftest` 集成非写 33/34：`sessions list` 的 preview 断言被实时 DSH 会话的 Markdown 预览触发（`##` / 表格 / `**` 已出现在 `lastPreview`），不是本轮代码回归；下一轮可在 host 侧把 preview 纯文本化。
+- 真实手机上的连接页 / 重连条外观仅由 Compose 代码与自动化逻辑测试保障，待用户下次打开 App 时目视确认。
+- 排障时对真机安装过调试版；解析地址用的 UDP 广播与 HTTP 探测和配对页使用同一套网络权限。

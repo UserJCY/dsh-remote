@@ -300,6 +300,21 @@ try {
     console.error(`LAYOUT FAILED: 出现横向滚动 scrollWidth=${layout.scrollWidth} innerWidth=${layout.innerWidth}`)
     process.exitCode = 1
   }
+  // 启动诊断：boot 结束必须置 __dshRemoteReady，原生页面看门狗/现场诊断依赖它。
+  const bootResult = await cdp.send('Runtime.evaluate', {
+    expression: `(() => ({
+      ready: window.__dshRemoteReady === true,
+      phase: window.__dshRemoteBoot?.phase ?? null,
+      bootEl: document.querySelector('#app .boot') !== null
+    }))()`,
+    returnByValue: true,
+  })
+  const bootInfo = bootResult.result?.value ?? {}
+  console.log('BOOT:', JSON.stringify(bootInfo))
+  if (bootInfo.ready !== true || bootInfo.phase !== 'ready' || bootInfo.bootEl === true) {
+    console.error('BOOT FAILED: 页面启动没有完成（window.__dshRemoteReady / __dshRemoteBoot 未置位）')
+    process.exitCode = 1
+  }
   const capture = async (name) => {
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png' })
     const outPath = path.join('docs/preview', name)
