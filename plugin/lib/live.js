@@ -20,6 +20,7 @@ import {
   textOfContent,
   truncateText,
 } from './transcript.js'
+import { projectionModel } from './sessions.js'
 
 /** List snapshot throttle from PROTOCOL §2.1. */
 const LIST_THROTTLE_MS = 500
@@ -353,13 +354,9 @@ export class LiveService {
         break
       }
       case 'model/selection': {
-        if (typeof data.provider === 'string' && typeof data.model === 'string') {
-          this.store.setModel(sessionId, {
-            provider: data.provider,
-            model: data.model,
-            ...(typeof data.reasoningEffort === 'string' ? { reasoningEffort: data.reasoningEffort } : {}),
-          })
-        }
+        // Durable event payload is the flat `{provider, model, reasoningEffort?}`.
+        const selection = projectionModel(data)
+        if (selection !== undefined) this.store.setModel(sessionId, selection)
         this.scheduleList()
         this.scheduleSession(sessionId)
         break
@@ -391,11 +388,15 @@ export class LiveService {
       this.scheduleSession(sessionId)
       return
     }
-    if (key === 'modelSelection' && typeof value?.provider === 'string' && typeof value?.model === 'string') {
-      this.store.setModel(sessionId, value)
-      this.sessions.updateProjectionContext(sessionId, key, value)
-      this.scheduleList()
-      this.scheduleSession(sessionId)
+    if (key === 'modelSelection') {
+      // Projection wire view is `{lastUsed, next}`; projectionModel unwraps it.
+      const selection = projectionModel(value)
+      if (selection !== undefined) {
+        this.store.setModel(sessionId, selection)
+        this.sessions.updateProjectionContext(sessionId, key, value)
+        this.scheduleList()
+        this.scheduleSession(sessionId)
+      }
       return
     }
     // TokenMeter projections drive the context ring (§2.9): recompute the

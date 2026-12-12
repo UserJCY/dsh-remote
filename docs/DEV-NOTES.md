@@ -145,4 +145,6 @@ adb shell am instrument -w -e requireGateway 1 `
 - **连接门约定（App 1.3+）**：`WebScreen` 不允许绕过 `Gate` 直接 `loadUrl`——WebView 只在 `/api/v1/health` + `/api/v1/server` 探测成功后创建；手机页面 boot 结束必须置 `window.__dshRemoteReady=true`，否则原生 15s 看门狗会判定「没渲染出来」并覆盖错误页。
 - **地址无关连接（App 1.4+）**：`GatewayResolver` 把 `PairingConfig` 当身份，`saved` 地址只是加速缓存；保存地址失败后用 `LanDiscovery.discover(..., graceAfterFirstReplyMs=600)` 搜索，再用 `knownPairings`（最近配对）的令牌核对。多台电脑时当前配对优先。真机联调可直接跑 `GatewayResolverInstrumentedTest`（见 §5），它会打印 `resolve saved=… result=… elapsed=…`。
 - **`blank` 不是「空」**（0.2.3 起）：Host 的 `sessionListMetadata.blank` 表示「折叠前缀没有 turn」，agent 创建/接管的会话（没有人类 prompt）也会是 `blank:true`。列表/详情返回的 `blank` 已经过对账（活动、运行、turn/start、有预览内容都会清）并在 `sessions.js` 用「无预览内容」兜底；不要直接透传 Host 的 blank，否则手机默认隐藏这类会话。
+- **`modelSelection` 投影是包装对象**：wire 形状 `{lastUsed, next}`（`next = pending ?? lastUsed`），不是扁平的 `{provider, model}`；durable `model/selection` 事件才是扁平的。解析模型一律走 `sessions.js` 的 `projectionModel()`，不要直接读 `.provider`。
+- **HMR 会卡死**：DSH 在「切换模型后保存默认模型」路径上偶发 `HMR transactions cannot be nested`，此后 `plugin_manager remove_bundle` 会一直失败；只能重启 DSH（profile 里已链接新版本，重启即加载）。
 - `tools/mock-gateway.mjs` 端口被占用会自动顺延（8787 → 8788），`cdp-probe` 的 URL 要跟着改；后台起的 mock 记得停。

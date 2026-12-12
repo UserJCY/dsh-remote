@@ -291,11 +291,11 @@ function projectionTitle(value) {
 }
 
 /**
- * Read the `modelSelection` projection value in either wire shape.
- * @param {unknown} value projection value.
+ * Read one model selection record (`{provider, model, reasoningEffort?}`).
+ * @param {unknown} value candidate value.
  * @returns {object | undefined} model selection.
  */
-function projectionModel(value) {
+function readSelection(value) {
   if (value === null || typeof value !== 'object') return undefined
   const provider = Reflect.get(value, 'provider')
   const model = Reflect.get(value, 'model')
@@ -306,6 +306,51 @@ function projectionModel(value) {
     model,
     ...(typeof reasoningEffort === 'string' ? { reasoningEffort } : {}),
   }
+}
+
+/**
+ * Read the `modelSelection` projection value in either wire shape.
+ *
+ * The Host's wire view is `{ lastUsed, next }` where `next = pending ?? lastUsed`
+ * (see `modelSelectionProjectionDefinition` in `@deepseek-ai/dsh-agent`); the
+ * durable `model/selection` event itself carries the flat `{provider, model}`.
+ * Accept both so the phone shows each Session's own model instead of the
+ * default one.
+ * @param {unknown} value projection value.
+ * @returns {object | undefined} model selection.
+ */
+export function projectionModel(value) {
+  const direct = readSelection(value)
+  if (direct !== undefined) return direct
+  if (value === null || typeof value !== 'object') return undefined
+  const next = readSelection(Reflect.get(value, 'next'))
+  if (next !== undefined) return next
+  return readSelection(Reflect.get(value, 'lastUsed'))
+}
+
+/**
+ * Read the last model actually used by one Session from its transcript events.
+ *
+ * `request/context` carries the provider/model of the request that produced it,
+ * so it is a good fallback when the projection cache has no `modelSelection`
+ * (very old Sessions). `model/selection` wins because it is an explicit choice.
+ * @param {object[]} events transcript events (oldest first).
+ * @returns {object | undefined} model selection.
+ */
+function lastRequestModel(events) {
+  if (!Array.isArray(events)) return undefined
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'model/selection') {
+      const selection = readSelection(event.data)
+      if (selection !== undefined) return selection
+    }
+    if (event?.type === 'request/context') {
+      const selection = readSelection(event.data)
+      if (selection !== undefined) return selection
+    }
+  }
+  return undefined
 }
 
 /**
@@ -565,8 +610,13 @@ export class SessionService {
     // the list-time projection hint, so the transcript cache wins.
     const cached = this.store.transcripts.get(sessionId)?.model
     if (cached !== undefined) return cached
+    // Exact projection values fetched for this Session (context reads, detail).
+    const exact = projectionModel(this.projectionValues.get(sessionId)?.modelSelection)
+    if (exact !== undefined) return exact
     const projected = projectionModel(row?.projections?.values?.modelSelection)
     if (projected !== undefined) return projected
+    // Never-used Sessions inherit the deployment default; the picker shows it as
+    // the intended selection instead of claiming the Session picked it.
     return this.bridge.defaultModel()
   }
 
@@ -821,6 +871,13 @@ export class SessionService {
       }
     }
     const transcript = await this.transcriptWindow(sessionId)
+    // Very old Sessions can lack the modelSelection projection: fall back to the
+    // last request/context in the transcript so the header and model picker show
+    // the model that was actually used, not the deployment default.
+    if (this.store.transcripts.get(sessionId)?.model === undefined) {
+      const fallbackModel = lastRequestModel(transcript.events)
+      if (fallbackModel !== undefined) this.store.setModel(sessionId, fallbackModel)
+    }
     const deliverables = await this.deliverablesOf(sessionId, transcript.events, transcript.at)
     const context = await this.contextOf(sessionId)
     const pending = subagent === true

@@ -1412,6 +1412,60 @@ async function offlineSuite() {
     assert.equal(store.session('empty').blank, true, 'untouched empty session stays blank')
     return 'activity/running/engaged/preview clear; untouched stays blank'
   })
+
+  group('offline: per-session model resolution')
+  await check('modelSelection wire view resolves the session model', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService, projectionModel } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    // Host wire view is `{lastUsed, next}`; `next = pending ?? lastUsed`.
+    assert.equal(
+      projectionModel({ lastUsed: { provider: 'p', model: 'm1' }, next: { provider: 'p', model: 'm2' } }).model,
+      'm2',
+      'next wins',
+    )
+    assert.equal(
+      projectionModel({ lastUsed: { provider: 'p', model: 'm1' }, next: null }).model,
+      'm1',
+      'lastUsed when nothing pending',
+    )
+    assert.equal(projectionModel({ provider: 'p', model: 'm3', reasoningEffort: 'max' }).reasoningEffort, 'max')
+    const store = new GatewayStore({ emit: () => {} })
+    const service = new SessionService({
+      bridge: { defaultModel: () => ({ provider: 'default', model: 'glm-5.3' }), sandboxWorkspaceRoot: () => undefined },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    store.upsertSummary({ sessionId: 'row-projected', updatedAt: 1, running: false, blank: false })
+    store.upsertSummary({
+      sessionId: 'row-projected-2',
+      updatedAt: 2,
+      running: false,
+      blank: false,
+      projections: { kind: 'cached', asOfSeq: 1, values: { modelSelection: { lastUsed: { provider: 'qianfan', model: 'deepseek-v4.1-flash' }, next: null } } },
+    })
+    service.projectionValues.set('row-projected', {
+      modelSelection: { lastUsed: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }, next: null },
+    })
+    assert.equal(
+      service.modelOf(store.session('row-projected'), 'row-projected').model,
+      'deepseek-v4.1-flash',
+      'exact projection values win over the deployment default',
+    )
+    assert.equal(
+      service.modelOf(store.session('row-projected-2'), 'row-projected-2').model,
+      'deepseek-v4.1-flash',
+      'cached list projection also unwraps',
+    )
+    store.setModel('row-projected', { provider: 'opencode-go', model: 'glm-5.3', reasoningEffort: 'max' })
+    assert.equal(
+      service.modelOf(store.session('row-projected'), 'row-projected').model,
+      'glm-5.3',
+      'a live switch wins over the projection',
+    )
+    return 'next/lastUsed unwrap + exact/cached projection + live switch precedence'
+  })
 }
 
 // ---------------------------------------------------------------------------

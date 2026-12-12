@@ -431,3 +431,38 @@ OK (1 test)
 ### 版本
 
 - 插件 **0.2.3**（已热重载，`/api/v1/health` version=0.2.3）；**App 无需重装**（界面/列表由网关实时提供，APK 仍是 1.4）。
+
+## 模型显示修复：所有会话都变成 GLM（0.2.4，2026-12-13）
+
+用户反馈：手机聊天页/模型选择器里所有会话都显示 GLM-5.3，但桌面各会话模型不同（例如「主agent」是 DeepSeek V4.1 Flash）。
+
+### 根因
+
+| 项 | 结论 |
+|---|---|
+| 现象 | 网关列表里 306/311 个会话的 `model` 都是 `opencode-go/glm-5.3`（部署默认模型），只有少数被实时监听过的会话是正确的 |
+| 直接原因 | DSH 的 `modelSelection` 投影 **wire 形状是 `{lastUsed, next}`**（见 `@deepseek-ai/dsh-agent` 的 `modelSelectionProjectionDefinition`：`next = pending ?? lastUsed`），而网关的 `projectionModel()` 只认扁平的 `{provider, model}` → 永远解析失败 → `modelOf()` 回退 `bridge.defaultModel()`，于是全部显示 GLM |
+| 证据（真实会话日志） | 「主agent」最后 `model/selection` 与 `request/context` 都是 `opencode-go/deepseek-v4.1-flash`；「代码审查 agent」是 `opencode-go/glm-5.3`。网关对两者都返回 GLM |
+
+### 修复
+
+| 层 | 改动 | 文件 |
+|---|---|---|
+| 投影解析 | `projectionModel()` 支持两种形状：扁平 `{provider, model}` 与 `{lastUsed, next}`（取 `next ?? lastUsed`），并导出给实时层复用 | `plugin/lib/sessions.js` |
+| 模型解析顺序 | `modelOf`：实时 `model/selection` 缓存 → 精确投影值（context/detail 读取缓存）→ 列表行投影 → 部署默认 | `plugin/lib/sessions.js` |
+| 详情兜底 | `buildDetail` 若仍无模型，从 transcript 里最后一条 `request/context`（或 `model/selection`）取实际使用的模型 | `plugin/lib/sessions.js` |
+| 实时事件 | `model/selection` 事件与 `modelSelection` 投影变更统一走 `projectionModel()` | `plugin/lib/live.js` |
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 单元测试 | offline host-selftest **36/36**（新增 per-session model 检查：next 优先、lastUsed 兜底、扁平事件、精确/缓存投影、实时切换优先级） |
+| 真实会话日志 | 解压 3 个真实会话日志并 fold：主agent=deepseek-v4.1-flash、设计agent=deepseek-v4.1-flash、代码审查=glm-5.3 —— 与桌面一致 |
+| 线上生效 | ⏳ **插件热重载被 DSH 的 HMR bug 卡住**：日志 `session-controller: model selection changed for the Session but the default was not saved: Error: HMR transactions cannot be nested`（用户切换模型时触发），随后 `remove_bundle` 持续报 `HMR transactions cannot be nested`。需要重启 DSH 后 0.2.4 才会加载（profile 已指向 0.2.4，重启即生效）；本轮无法在不重启的情况下验证线上 detail model |
+| 手机端 | App 无需更新；DSH 重启后重新打开会话，聊天页模型标签与模型选择器的「当前」标记应显示各会话自己的模型 |
+
+### 备注
+
+- 列表接口的 `model` 对冷会话仍可能回退默认值（列表不展示模型，只作为详情加载前的占位）；详情/SSE session 帧会给出正确模型。
+- HMR 卡住与本轮修复无关（DSH 自身在模型选择保存路径上的嵌套事务 bug），同一台机器上之前也偶发；重启后恢复正常。
