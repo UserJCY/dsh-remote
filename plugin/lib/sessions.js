@@ -325,6 +325,30 @@ export function isSubagentSummary(summary) {
 }
 
 /**
+ * Whether a stored preview carries real content.
+ *
+ * `blank` comes from the Host's persisted list metadata and can lag behind
+ * reality (agent-created Sessions have no human turn but do have messages).
+ * A non-empty preview proves the Session has content, so it must not be
+ * treated as blank and hidden by the phone's "empty sessions" filter.
+ * @param {{preview: string|null} | null | undefined} preview preview row.
+ * @returns {boolean} true when the preview text is non-empty.
+ */
+function hasPreviewContent(preview) {
+  return typeof preview?.preview === 'string' && preview.preview.trim() !== ''
+}
+
+/**
+ * Effective blank flag: Host's blank bit AND no preview content.
+ * @param {object} row stored summary row.
+ * @param {{preview: string|null} | null | undefined} preview preview row.
+ * @returns {boolean} blank state.
+ */
+function effectiveBlank(row, preview) {
+  return row?.blank === true && hasPreviewContent(preview) === false
+}
+
+/**
  * Session list/detail/message/page composition.
  */
 export class SessionService {
@@ -767,7 +791,7 @@ export class SessionService {
       origin: subagent ? 'subagent' : 'session',
       readOnly: subagent,
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
-      blank: row.blank === true,
+      blank: effectiveBlank(row, preview),
       cwd: typeof row.cwd === 'string' ? row.cwd : null,
     }
   }
@@ -835,7 +859,7 @@ export class SessionService {
       ...(this.store.errors.has(sessionId) ? { lastError: this.store.errors.get(sessionId) } : {}),
       running: subagent === true ? row?.running === true : state?.running === true || row?.running === true,
       active: subagent === true ? false : state?.active === true,
-      blank: row.blank === true,
+      blank: effectiveBlank(row, this.store.preview(sessionId)),
       isSubagent: subagent === true,
       subagent: subagent === true,
       origin: subagent === true ? 'subagent' : 'session',

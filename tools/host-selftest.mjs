@@ -1371,6 +1371,47 @@ async function offlineSuite() {
     assert.equal(detailTitle, '新标题')
     return `title=${summary.title} model=${summary.model.provider}/${summary.model.model}`
   })
+
+  group('offline: blank reconciliation (agent-created sessions)')
+  await check('preview content clears the list blank bit', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    const service = new SessionService({
+      bridge: { defaultModel: () => null, sandboxWorkspaceRoot: () => undefined },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    store.upsertSummary({ sessionId: 'agent-made', updatedAt: 100, running: false, blank: true, cwd: 'D:\\proj' })
+    const before = (await service.buildList()).sessions.find((session) => session.id === 'agent-made')
+    assert.equal(before.blank, true, 'no preview → still blank (hidden on the phone)')
+    store.setPreview('agent-made', '【代码审查agent】报告已交主控，原地待命。', 'assistant')
+    const after = (await service.buildList()).sessions.find((session) => session.id === 'agent-made')
+    assert.equal(after.blank, false, 'preview content → no longer blank (shown on the phone)')
+    assert.equal(after.lastPreview, '【代码审查agent】报告已交主控，原地待命。')
+    return `blank ${before.blank} -> ${after.blank}`
+  })
+  await check('activity / running / engagement clear the blank bit', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    store.upsertSummary({ sessionId: 'activity', updatedAt: 10, running: false, blank: true })
+    store.setActivity('activity', 20)
+    assert.equal(store.session('activity').blank, false, 'activity clears blank')
+    store.upsertSummary({ sessionId: 'running', updatedAt: 10, running: false, blank: true })
+    store.setRunning('running', true)
+    assert.equal(store.session('running').blank, false, 'running clears blank')
+    store.upsertSummary({ sessionId: 'engaged', updatedAt: 10, running: false, blank: true })
+    store.markEngaged('engaged')
+    assert.equal(store.session('engaged').blank, false, 'markEngaged clears blank')
+    store.upsertSummary({ sessionId: 'preview', updatedAt: 10, running: false, blank: true })
+    store.setPreview('preview', '内容', 'user')
+    assert.equal(store.session('preview').blank, false, 'preview clears blank')
+    store.upsertSummary({ sessionId: 'empty', updatedAt: 10, running: false, blank: true })
+    assert.equal(store.session('empty').blank, true, 'untouched empty session stays blank')
+    return 'activity/running/engaged/preview clear; untouched stays blank'
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,7 +1537,8 @@ async function integrationSuite() {
     assert.ok(!rows.some((session) => session.id === SEEDED_PARENT_ID), 'archived seeded parent is hidden by default')
     const workspace = (response.json?.workspaces ?? []).find((entry) => (entry.sessionIds ?? []).includes(SEEDED_ID))
     assert.ok(workspace !== undefined, '设计agent stays inside its workspace group')
-    assert.equal(workspace.sessionIds.length, 7, 'Thomemoria workspace shows 7 ordinary sessions')
+    assert.ok(workspace.sessionIds.length >= 7, `Thomemoria workspace keeps its ordinary sessions (got ${workspace.sessionIds.length})`)
+    assert.ok(workspace.sessionIds.every((id) => rows.some((session) => session.id === id)), 'group ids all exist in the list')
     return `${workspace.title}: ${workspace.sessionIds.length} sessions`
   })
   await check('seeded child detail/history are readable without readOnly', async () => {

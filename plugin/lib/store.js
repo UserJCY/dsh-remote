@@ -289,6 +289,11 @@ export class GatewayStore {
 
   /**
    * Record activity metadata for one Session.
+   *
+   * Activity means the Session has been engaged (the DSH desktop client clears
+   * its blank bit on the same signal). Without this, sessions created or taken
+   * over by agents stay `blank:true` forever and the phone hides them as
+   * "empty sessions".
    * @param {string} sessionId Session identity.
    * @param {number} updatedAt epoch milliseconds.
    * @returns {void}
@@ -296,7 +301,20 @@ export class GatewayStore {
   setActivity(sessionId, updatedAt) {
     const row = this.sessions.get(sessionId)
     if (row === undefined) return
-    if (Number.isFinite(updatedAt)) row.updatedAt = updatedAt
+    if (!Number.isFinite(updatedAt)) return
+    const previous = Number.isFinite(row.updatedAt) ? row.updatedAt : 0
+    row.updatedAt = updatedAt
+    if (updatedAt > previous) row.blank = false
+  }
+
+  /**
+   * Mark one Session as engaged (e.g. a turn started): it is no longer blank.
+   * @param {string} sessionId Session identity.
+   * @returns {void}
+   */
+  markEngaged(sessionId) {
+    const row = this.sessions.get(sessionId)
+    if (row !== undefined) row.blank = false
   }
 
   /**
@@ -309,7 +327,11 @@ export class GatewayStore {
     const row = this.sessions.get(sessionId)
     if (row === undefined) return
     row.running = running === true
-    if (running === true) this.errors.delete(sessionId)
+    if (running === true) {
+      this.errors.delete(sessionId)
+      // 开始运行说明已经参与过（与桌面客户端的 blank 对账一致）。
+      row.blank = false
+    }
   }
 
   /**
@@ -331,6 +353,11 @@ export class GatewayStore {
    */
   setPreview(sessionId, preview, lastRole) {
     this.previews.set(sessionId, { preview, lastRole })
+    // 有预览说明这条会话已经有内容（用户消息/助手回复），不再是空白会话。
+    if (typeof preview === 'string' && preview.trim() !== '') {
+      const row = this.sessions.get(sessionId)
+      if (row !== undefined) row.blank = false
+    }
   }
 
   /**

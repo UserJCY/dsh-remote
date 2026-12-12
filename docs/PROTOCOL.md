@@ -122,6 +122,7 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
 - **子代理会话**：以 Host 的 `origin==='subagent'` 为**唯一**判定。只有这类会话是 `subagent:true / readOnly:true`，出现在列表但恒 `pinned:false`、`archived:false`（归档语义跳过），`parentSessionId` 为直接父会话，客户端显示「子代理」标识并折叠、隐藏发送/停止/改名/置顶/归档/换模型等写入口。
 - **seeded/child 会话**（只有 `parentSession` 元数据、`origin` 不是 `subagent`）：按**普通会话**返回（`subagent:false / origin:"session" / readOnly:false`），照常平铺、可发送/改名/归档，`archived` 为 Host 真实值；`parentSessionId` 仅作为信息字段返回（供调试/父会话链接），不影响分类。
 - `lastPreview`：最近一条消息的纯文本摘要（去掉 Markdown 标记，≤140 字），没有则 null。
+- `blank`：Host 的「空白会话」位。网关会把它规范成「没有任何内容」——只要该会话有 `lastPreview`、收到过活动（`api-session/activity`）、开始过回合或仍在运行，就不再是 `blank`（agent 创建/接管的会话没有人类回合，但已有消息，必须显示）。手机端默认隐藏 `blank:true` 的会话，可在「⋯」菜单里临时显示。
 - `rev`：列表快照版本，单调递增；客户端只用它丢弃过期响应，不做增量。
 - 客户端默认每 15s 拉一次兜底；SSE 的 `sessions` 事件会即时推送。
 

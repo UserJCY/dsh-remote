@@ -16,6 +16,7 @@ import {
   BlockAccumulator,
   blocksFromStreamRecords,
   previewOfItem,
+  stripMarkdown,
   textOfContent,
   truncateText,
 } from './transcript.js'
@@ -312,6 +313,7 @@ export class LiveService {
       case 'turn/start': {
         this.store.turns.set(sessionId, { startedAt: Number(event.time), turn: Number(data.turn) })
         this.store.errors.delete(sessionId)
+        this.store.markEngaged(sessionId)
         this.store.publish('turn', { sessionId, state: 'started', at: Number(event.time) })
         this.scheduleList()
         this.scheduleSession(sessionId)
@@ -330,14 +332,15 @@ export class LiveService {
       }
       case 'user/message': {
         if (data.source?.kind !== 'user') break
-        const preview = truncateText(textOfContent(data.content), 140)
+        // PROTOCOL §2.1：预览是纯文本，列表里不能出现 ** / ## / 表格行这类 Markdown 标记。
+        const preview = truncateText(stripMarkdown(textOfContent(data.content)), 140)
         if (preview !== '') this.store.setPreview(sessionId, preview, 'user')
         this.scheduleList()
         break
       }
       case 'assistant/message': {
         const text = textOfContent(data.message?.content)
-        if (text !== '') this.store.setPreview(sessionId, truncateText(text, 140), 'assistant')
+        if (text !== '') this.store.setPreview(sessionId, truncateText(stripMarkdown(text), 140), 'assistant')
         this.scheduleList()
         break
       }

@@ -186,9 +186,9 @@
 
 | 项 | 结果 |
 |---|---|
-| `node tools/host-selftest.mjs --offline` | **33/33** 全绿（0.2.0 build） |
-| `node tools/host-selftest.mjs`（集成非写） | **34/34** 全绿（0.2.0 build，含 §2.9–2.11 三条新路由真实执行） |
-| `node tools/host-selftest.mjs --write`（host-gateway 侧） | **40/40** 全绿 |
+| `node tools/host-selftest.mjs --offline` | **35/35** 全绿（0.2.3 build） |
+| `node tools/host-selftest.mjs`（集成非写） | **34/34** 全绿（0.2.3 build，含 §2.9–2.11 三条新路由真实执行） |
+| `node tools/host-selftest.mjs --write`（host-gateway 侧） | **40/40** 全绿（0.2.2 build；0.2.3 轮未跑写入路径） |
 | SSE 顺序（`tools/sse-trace.mjs`） | `turn started → append:user(rev2) → append:assistant streaming(rev3) → update(rev4) → turn ended`，revision 单调 |
 | 设备注册防污染 | 浏览器/无头预览不再登记；仅真机 deviceId 可入表；上限 20 / 30 天 TTL |
 | 上传暂存老化 | 7 天 TTL + 上限 500，prune 同步删字节文件 |
@@ -213,7 +213,7 @@
 | `POST /api/v1/sessions/{id}/commands` | ✅ | `/compact` → 202 `{ok:true,accepted:true}`；转录出现 `cmd_*` 折叠 notice「/compact 已完成：Compacted 19 history items (~2665 tokens).」+「上下文已压缩：…」；context 14999→13274（messageTokens 2699→974），会话回 idle；`/nope`、无斜杠 → 200 `{ok:false,code:"unknown_command"}` |
 | `context` 内嵌详情 / SSE `session` 帧 | ✅ | 集成自检实际 watch 到 `session.context` 为 object；投影变化（contextPressure/contextBreakdown/tokenUsage）触发节流 `session` 帧 |
 | 隐藏命令过滤 / 只读子代理 | ✅ | permission/export/model 不在目录；`POST /commands` 对 `origin:'subagent'` 返回 409 `subagent_read_only`（离线断言） |
-| Host 自检 | ✅ | 离线 33/33、集成 34/34（3 条新路由真实执行）、`--write` 40/40 |
+| Host 自检 | ✅ | 离线 35/35、集成 34/34（3 条新路由真实执行）、`--write` 40/40 |
 
 ### 手机 Web UI（真实网关，桌面无头 Chrome 390px）
 | 项 | 结果 | 证据 |
@@ -397,3 +397,37 @@ OK (1 test)
 
 - 电脑 IP 只是「加速缓存」：能连就直连，连不上就按配对身份在局域网里找，因此 DHCP 换网段、路由器重启、Wi-Fi 换频段都不再需要重新配对。
 - 若局域网里有从未配对过的 DSH 电脑，会显示「找到了电脑，但配对已失效」并提示重新扫码，不会误连到别的电脑上。
+
+## 空会话判定修复：agent 新开的会话被手机隐藏（0.2.3，2026-12-12）
+
+用户反馈：新开的「代码审查 agent」在电脑侧边栏可见，手机会话列表却读不出来（ThomeMoria 组显示 7 个，桌面是 8 个）。
+
+### 根因
+
+| 项 | 结论 |
+|---|---|
+| 直接原因 | 该会话的 Host 列表元数据 `blank:true`（DSH 定义：折叠前缀里没有 turn），而手机默认隐藏空白会话 → 整行不渲染 |
+| 为什么 agent 会话是 blank | agent 创建/接管的会话没有人类 prompt（只有 agent 之间的消息），或 Host 的 `sessionListMetadata.blank` 尚未随活动更新；DSH 桌面客户端会在活动/运行时把 blank 位清掉，网关只透传持久化值，没有做同样的对账 |
+| 另一个问题 | Host 的 `lastPreview` 会带 Markdown（`**`、表格、`##`），与协议「纯文本摘要」不符，手机列表会显示原始标记（host-selftest 的 preview 断言也因此长期 33/34） |
+
+### 修复
+
+| 层 | 改动 | 文件 |
+|---|---|---|
+| blank 对账 | `store.setActivity`（updatedAt 前进）、`setRunning(true)`、`turn/start`、`setPreview`（有内容）都会清掉 blank；新增 `markEngaged` | `plugin/lib/store.js`、`plugin/lib/live.js` |
+| 列表/详情兜底 | `blank = Host blank && 无预览内容`：即使历史行没等到活动事件，只要有 `lastPreview` 就按「非空白」返回，手机立即显示 | `plugin/lib/sessions.js` |
+| 预览纯文本化 | 实时 `user/message`、`assistant/message` 的预览走 `stripMarkdown`（折叠路径原本已是纯文本） | `plugin/lib/live.js` |
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 线上 API | `代码审查 agent` → `blank:false`，预览无 Markdown；全量 311 会话中 Markdown 预览 **0** 条；真正空白的「新会话」仍有 2 个 `blank:true`（继续隐藏） |
+| 真实网关页面（同源无头 Chrome，与手机同一套 Web 资源） | `LIVE-PAGE: {ready:true, rows:33, hasTargetRow:true, thomeGroup:"8"}` → 「代码审查 agent」已渲染，ThomeMoria 组计数 8 |
+| host-selftest | 离线 **35/35**（新增 2 条 blank 对账用例）；集成非写 **34/34 全绿**（预览纯文本断言恢复通过；写路径本轮未跑） |
+| 手机端 | 页面每 15s 拉一次列表、SSE 也会推 `sessions`，重新打开 App 或等一次刷新即会显示；本轮无线 adb 端口变化未能现场截屏复核 |
+| 稳定性 | host-selftest 原先把 ThomeMoria 会话数写死为 7，改为 `>= 7` + 组内 id 都存在，避免真实数据增长导致的假失败 |
+
+### 版本
+
+- 插件 **0.2.3**（已热重载，`/api/v1/health` version=0.2.3）；**App 无需重装**（界面/列表由网关实时提供，APK 仍是 1.4）。
