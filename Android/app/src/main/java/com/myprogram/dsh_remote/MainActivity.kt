@@ -57,6 +57,8 @@ import com.myprogram.dsh_remote.data.GatewayConnector
 import com.myprogram.dsh_remote.data.GatewayException
 import com.myprogram.dsh_remote.data.GatewayResolver
 import com.myprogram.dsh_remote.data.LanDiscovery
+import com.myprogram.dsh_remote.data.LanSweep
+import com.myprogram.dsh_remote.data.NetAddress
 import com.myprogram.dsh_remote.data.PairingConfig
 import com.myprogram.dsh_remote.data.PairingParser
 import com.myprogram.dsh_remote.data.PairingStore
@@ -135,21 +137,31 @@ class MainActivity : ComponentActivity(), BridgeHost {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallbackPrimed = false
+    private var lastNetworkSignature: String? = null
     private val networkChangeRunnable = Runnable {
         networkEpoch += 1
         Log.i(TAG, "network changed -> epoch=$networkEpoch")
     }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            lastNetworkSignature = currentIpv4Signature(network)
             onNetworkEvent("available")
         }
 
         override fun onLost(network: Network) {
+            lastNetworkSignature = null
             onNetworkEvent("lost")
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            // 同一 Wi-Fi 下 DHCP 续租换 IP 时也会回调，地址可能已变
+            // DHCP 续租 / IPv6 RA / 路由变化都会回调，但 IPv4 地址没变时不是真正的换网；
+            // 只有 IPv4 地址或前缀变了才让连接门重新解析（避免刚连上就无谓地闪一次重连提示）。
+            val signature = LanDiscovery.ipv4Signature(linkProperties)
+            if (networkCallbackPrimed && signature == lastNetworkSignature) {
+                Log.i(TAG, "network event link-properties ignored (ipv4 unchanged: $signature)")
+                return
+            }
+            lastNetworkSignature = signature
             onNetworkEvent("link-properties")
         }
 
@@ -288,20 +300,28 @@ class MainActivity : ComponentActivity(), BridgeHost {
         }
     }
 
+    /** 当前网络的 IPv4 接口签名（地址/前缀列表）；用于区分真正的 IP 变化与 link-properties 抖动。 */
+    private fun currentIpv4Signature(network: Network): String {
+        val props = runCatching {
+            getSystemService(ConnectivityManager::class.java)?.getLinkProperties(network)
+        }.getOrNull()
+        return LanDiscovery.ipv4Signature(props)
+    }
+
     /**
      * 网络回调在 Connectivity 线程触发，统一切到主线程处理：
      * - 第一次回调只当作基线（离线启动时可能是 onUnavailable，之后 onAvailable 才算变化）；
-     * - 之后的 available/lost/link-properties 用 trailing 去抖合并（Wi-Fi 切换会连发多个回调），
-     *   静默 [NETWORK_DEBOUNCE_MS] 后只让 networkEpoch +1 一次。
+     * - 之后的 available/lost/真实 IPv4 变化的 link-properties 用 trailing 去抖合并
+     *   （Wi-Fi 切换会连发多个回调），静默 [NETWORK_DEBOUNCE_MS] 后只让 networkEpoch +1 一次。
      */
     private fun onNetworkEvent(reason: String) {
+        if (!networkCallbackPrimed) {
+            networkCallbackPrimed = true
+            Log.i(TAG, "network callback baseline ($reason)")
+            return
+        }
         runOnUiThread {
             if (isDestroyed || isFinishing) return@runOnUiThread
-            if (!networkCallbackPrimed) {
-                networkCallbackPrimed = true
-                Log.i(TAG, "network callback baseline ($reason)")
-                return@runOnUiThread
-            }
             mainHandler.removeCallbacks(networkChangeRunnable)
             mainHandler.postDelayed(networkChangeRunnable, NETWORK_DEBOUNCE_MS)
             Log.i(TAG, "network event $reason (debounced)")
@@ -491,17 +511,36 @@ class MainActivity : ComponentActivity(), BridgeHost {
             store.recent().filter { it.token != saved.token }.take(3)
         }.getOrDefault(emptyList())
         val result = withContext(Dispatchers.IO) {
+            // 只探测与手机当前处于同一 IPv4 子网的保存地址：手机热点时期电脑的旧 IP
+            // （如 192.168.2.x）回到家里 Wi-Fi 后不可达，逐个探测会让重连卡在旧地址上。
+            val localSubnets = runCatching { LanDiscovery.localIpv4Subnets(applicationContext) }
+                .getOrDefault(emptyList())
+            val acceptUrl: (String) -> Boolean = { url -> NetAddress.isInAnySubnet(url, localSubnets) }
             GatewayResolver.resolve(
                 saved = saved,
                 knownPairings = recent,
                 discover = {
-                    LanDiscovery.discover(
+                    // UDP 广播不可用时（部分路由器/手机系统会丢弃）并行做同网段 TCP 健康检查兜底
+                    LanSweep.discoverGateways(
                         applicationContext,
                         DISCOVERY_TIMEOUT_MS,
                         DISCOVERY_GRACE_MS,
                     )
                 },
+                acceptUrl = acceptUrl,
                 onStage = { stage -> runOnUiThread { onStage(stage) } },
+            )
+        }
+        when (result) {
+            is GatewayResolver.Result.Ready -> Log.i(
+                TAG,
+                "gateway resolved base=${result.config.baseUrl} discovery=${result.discoveryUsed} changed=${result.changed}",
+            )
+
+            is GatewayResolver.Result.Failed -> Log.w(
+                TAG,
+                "gateway resolve failed kind=${result.kind} tried=${result.triedUrls.joinToString(",")} " +
+                    "discovered=${result.discoveredHosts.joinToString(",")}",
             )
         }
         if (result is GatewayResolver.Result.Ready && result.changed) {

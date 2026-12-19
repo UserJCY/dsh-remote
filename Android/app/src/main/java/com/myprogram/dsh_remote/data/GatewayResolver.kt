@@ -92,6 +92,9 @@ object GatewayResolver {
      * @param knownPairings 其它「配对过的电脑」（最近配对列表）；用它们的令牌核对发现的电脑
      * @param discover 局域网发现（UDP）；默认什么都不做，方便单测注入
      * @param probe 地址探测；默认走真实 HTTP（/api/v1/health + /api/v1/server）
+     * @param acceptUrl 该地址是否值得探测（通常是「是否在手机当前 IPv4 子网内」）。
+     *   不在当前子网的保存地址（例如手机热点时期电脑的旧 IP）直接跳过：
+     *   既不会让重连提示停在旧 IP 上，也能立刻进入 UDP 重新发现。默认全部接受。
      * @param onStage 阶段回调（在调用方线程执行；跨线程调用请自行切线程）
      * @returns 可用的配对配置或失败原因
      */
@@ -100,6 +103,7 @@ object GatewayResolver {
         knownPairings: List<PairingConfig> = emptyList(),
         discover: suspend () -> List<DiscoveredGateway> = { emptyList() },
         probe: (url: String, token: String) -> Probe = ::probeHttp,
+        acceptUrl: (String) -> Boolean = { true },
         onStage: (Stage) -> Unit = {},
     ): Result = coroutineScope {
         val probed = linkedSetOf<String>() // "url|token"，同一组合只试一次
@@ -116,7 +120,7 @@ object GatewayResolver {
 
         /** 用指定配对去探测一个地址；返回 true 表示它可用。 */
         suspend fun tryProbe(url: String, pairing: PairingConfig, announce: Boolean): Boolean {
-            if (url.isBlank()) return false
+            if (url.isBlank() || !acceptUrl(url)) return false
             val key = "$url|${pairing.token}"
             if (!probed.add(key)) return false
             if (attempts >= MAX_TOTAL_PROBES) return false
@@ -140,7 +144,8 @@ object GatewayResolver {
         }
 
         onStage(Stage.Connecting)
-        // 保存的地址可能包含旧 DHCP 地址 / 另一频段的地址，按顺序试，能连上就不必广播。
+        // 保存的地址可能包含旧 DHCP 地址 / 另一网络（手机热点等）的地址；只试当前子网的，
+        // 能连上就不必广播。
         val savedUrls = saved.orderedUrls().take(MAX_SAVED_PROBES)
         for ((index, url) in savedUrls.withIndex()) {
             // 第一个地址沿用「正在连接电脑…」，后续地址显示具体地址。
@@ -182,12 +187,14 @@ object GatewayResolver {
                     for (url in pairing.orderedUrls()) if (url != usableUrl) add(url)
                 }
                 for (url in discoveredUrls) if (url != usableUrl) add(url)
-            }.filter { it.isNotBlank() }.distinct().take(MAX_SAVED_CANDIDATES)
+            }.filter { it.isNotBlank() }.distinct()
+            // 当前子网的候选优先保留（旧的跨网段 IP 仍留作以后回到那个网络时使用）。
+            val prioritized = candidates.filter(acceptUrl) + candidates.filterNot(acceptUrl)
             return@coroutineScope Result.Ready(
                 config = base.copy(
                     baseUrl = usableUrl,
                     hostName = workingHost ?: base.hostName,
-                    candidateUrls = candidates,
+                    candidateUrls = prioritized.take(MAX_SAVED_CANDIDATES),
                     lastUsedAt = System.currentTimeMillis(),
                 ),
                 changed = usableUrl != saved.baseUrl || base.token != saved.token,

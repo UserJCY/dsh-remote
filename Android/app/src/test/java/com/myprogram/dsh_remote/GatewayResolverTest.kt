@@ -234,4 +234,106 @@ class GatewayResolverTest {
         assertEquals(GatewayResolver.FailureKind.Unauthorized, result.kind)
         assertEquals(listOf("SomeOtherPc"), result.discoveredHosts)
     }
+
+    // ---- 当前子网过滤：不再逐个探测旧网络（手机热点）的候选 IP ----
+
+    @Test
+    fun skipsOutOfSubnetCandidatesAndUsesInSubnetCandidateDirectly() = runBlocking {
+        val staleBase = "http://192.168.2.37:8765"
+        val current = "http://192.168.0.133:8765"
+        val attempts = mutableListOf<String>()
+        val stages = mutableListOf<GatewayResolver.Stage>()
+        var discovered = false
+        val result = GatewayResolver.resolve(
+            saved = pairing(
+                staleBase,
+                candidates = listOf("http://192.168.2.27:8765", current, "http://192.168.2.20:8765"),
+            ),
+            discover = {
+                discovered = true
+                emptyList()
+            },
+            probe = { url, _ ->
+                attempts.add(url)
+                if (url == current) {
+                    GatewayResolver.Probe.Ok("Lenovo")
+                } else {
+                    GatewayResolver.Probe.Failed(GatewayResolver.FailureKind.Unreachable)
+                }
+            },
+            acceptUrl = { it.contains("192.168.0.") },
+            onStage = { stages.add(it) },
+        )
+        assertTrue(result is GatewayResolver.Result.Ready)
+        result as GatewayResolver.Result.Ready
+        assertEquals(current, result.config.baseUrl)
+        assertTrue(result.changed)
+        assertFalse("当前子网有可用候选时不应先广播", discovered)
+        assertEquals(listOf(current), attempts)
+        assertEquals(
+            listOf(GatewayResolver.Stage.Connecting, GatewayResolver.Stage.Trying(current)),
+            stages,
+        )
+    }
+
+    @Test
+    fun goesStraightToDiscoveryWhenAllSavedAddressesAreOutsideCurrentSubnet() = runBlocking {
+        val current = "http://10.0.0.8:8765"
+        val attempts = mutableListOf<String>()
+        val stages = mutableListOf<GatewayResolver.Stage>()
+        val result = GatewayResolver.resolve(
+            saved = pairing(
+                "http://192.168.2.37:8765",
+                candidates = listOf("http://192.168.2.27:8765", "http://192.168.2.20:8765"),
+            ),
+            discover = { listOf(DiscoveredGateway("Lenovo", listOf(current))) },
+            probe = { url, _ ->
+                attempts.add(url)
+                GatewayResolver.Probe.Ok("Lenovo")
+            },
+            acceptUrl = { it.contains("10.0.0.") },
+            onStage = { stages.add(it) },
+        )
+        assertTrue(result is GatewayResolver.Result.Ready)
+        result as GatewayResolver.Result.Ready
+        assertEquals(current, result.config.baseUrl)
+        assertTrue(result.changed)
+        assertTrue(result.discoveryUsed)
+        assertEquals("旧网段保存地址不应再被探测", listOf(current), attempts)
+        assertEquals(
+            listOf(
+                GatewayResolver.Stage.Connecting,
+                GatewayResolver.Stage.Discovering,
+                GatewayResolver.Stage.Trying(current),
+            ),
+            stages,
+        )
+        // 当前子网的发现地址优先保留，旧的跨网段候选仍保留给以后回到那个网络时使用
+        assertEquals("http://192.168.2.37:8765", result.config.candidateUrls.first())
+    }
+
+    @Test
+    fun doesNotProbeDiscoveredAddressesOutsideCurrentSubnet() = runBlocking {
+        val attempts = mutableListOf<String>()
+        val result = GatewayResolver.resolve(
+            saved = pairing("http://192.168.2.37:8765"),
+            discover = {
+                listOf(
+                    DiscoveredGateway(
+                        "Lenovo",
+                        listOf("http://192.168.2.50:8765", "http://192.168.0.140:8765"),
+                    ),
+                )
+            },
+            probe = { url, _ ->
+                attempts.add(url)
+                GatewayResolver.Probe.Ok("Lenovo")
+            },
+            acceptUrl = { it.contains("192.168.0.") },
+        )
+        assertTrue(result is GatewayResolver.Result.Ready)
+        result as GatewayResolver.Result.Ready
+        assertEquals("http://192.168.0.140:8765", result.config.baseUrl)
+        assertEquals(listOf("http://192.168.0.140:8765"), attempts)
+    }
 }

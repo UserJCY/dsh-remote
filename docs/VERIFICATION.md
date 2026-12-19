@@ -511,3 +511,60 @@ DSH 在 12-17 升级并改名 **DeepSeek Harness 0.3.0-rc.4**（旧 DSH NEXT 0.2
 - 新 DSH 的日志目录尚未找到（旧 `~/.dsh/logs/desktop-next.log` 停在 13:48 不再更新），因此无法直接 grep 新日志；结论来自活体探测/soak/自检。
 - 未分组组有 294 条（其中 292 条是子代理，折叠显示）；这是与 0.3 桌面一致的语义（真正计入工作区的只有 43 条可见会话）。
 - `requestTimeout=30min` 是整请求接收预算，极慢上传超过会被 408（可调大）。
+
+## 重连加载圈渲染 + 真机 UDP 发现失效导致「又连不上」（App 1.7，2026-12-20）
+
+用户反馈：① 手机上重连提示里的加载圆圈渲染错乱（截图：胶囊内一个约 40dp 的大圆弧被裁切，压在标题栏和「…」按钮上，胶囊显示 `正在连接 192.168.2.37:8765…`，页面仍是缓存内容）；② 手机又连不上了，要求修好后直接用无线调试安装。本轮用无线 adb（`192.168.0.122:44777`）接上真机，拉取了 logcat、DataStore 与截图做定位，并完成真机回归。
+
+### 1. 根因
+
+| # | 问题 | 证据 / 根因 |
+|---|---|---|
+| 1 | 加载圆圈巨大且被裁切 | `Android/app/src/main/java/com/myprogram/dsh_remote/ui/web/GateScreen.kt` 的 `GatewayReconnectBanner` 写的是 `CircularProgressIndicator(modifier = Modifier.height(14.dp), strokeWidth = 2.dp)`。Material3 的 `CircularProgressIndicator` 默认直径 40dp（内部 `size(40.dp)`），只加 `height(14.dp)` 只压扁了布局槽，圆仍按 40dp 绘制并溢出/被裁切；截图里圆弧横跨约 130px（520dpi≈40dp）与之吻合。同文件整页连接页用的 `.size(24.dp)` 则渲染正常。 |
+| 2 | 重连时逐个探测旧热点 IP，提示停在旧地址 | 真机 DataStore（`active_pairing`）确认保存的 `baseUrl=http://192.168.0.133:8765`，但 `candidateUrls` 仍是以前手机热点时期的 `192.168.2.37 / .2.27 / .2.20`。`GatewayResolver` 对所有候选不区分网段、按顺序逐个探测（每个 connect 1.5s 超时）；截图时刻电脑地址 `.133` 不可达（电脑暂时掉线/换网），于是第 2 个候选 `.2.37` 被显示在重连胶囊上；哪怕电脑随后回来，也要先耗完旧网段候选才进入发现，叠加失败退避（4→8→16→30s），体感就是「一直连不上」。 |
+| 3 | **关键：手机上的 UDP 广播发现根本收不到回包** | 在 1.6 上把 DataStore 的 `baseUrl` 临时改成同网段不可达的 `192.168.0.254`（保留旧候选）复现「保存地址失效」：`LanDiscovery: discover start targets=255.255.255.255,192.168.0.255` → `discover sent=2 packets` → `discover done found=0`；WebView 连接门 16s 未恢复，`NotificationWatchService` 也一直重试 `.254`（后台重新发现同样 `found=0`）。同一部手机 TCP 到电脑 `192.168.0.133:8765` 正常（App 日常 API/SSE 均走 TCP）。说明该 Wi-Fi/小米 HyperOS 环境下 App 发出的 UDP 广播（或回包）不可用；此前所有「换 IP 自动恢复」都依赖这条失效路径，这是「手机又连不上」的直接原因。 |
+| 4 | 伪网络变化触发无意义重解析 | `MainActivity` 的 `NetworkCallback.onLinkPropertiesChanged` 把 DHCP 续租 / IPv6 RA / 路由变化也当成换网；启动日志显示 `network callback baseline (available)` 后 1.5s 就 `network event link-properties (debounced)` → `network changed -> epoch=1`，随后刚连上的连接门又被重置；`NotificationWatchService` 同样会因 link-properties 断开健康 SSE。 |
+
+### 2. 修复
+
+| 文件 | 改动 |
+|---|---|
+| `Android/.../ui/web/GateScreen.kt` | `GatewayReconnectBanner` 的 `CircularProgressIndicator` 改为 `Modifier.size(14.dp)`，与整页连接页的 `.size(24.dp)` 一致；不再用 `height` 约束圆。 |
+| `Android/.../data/NetAddress.kt` | 新增纯 JVM 工具：`Ipv4Subnet`、`urlHost()`、`inSubnet()`、`isInAnySubnet()`（子网列表为空时不过滤，保持兼容）。 |
+| `Android/.../data/LanDiscovery.kt` | 新增 `localIpv4Subnets()`（全部 IPv4 接口，用于过滤候选）、`localLanIpv4Subnets()`（排除蜂窝，用于局域网扫描）、`ipv4Signature(LinkProperties)`（排序后的 `IPv4/前缀` 签名，用于识别真正的 IP 变化）。 |
+| `Android/.../data/GatewayResolver.kt` | `resolve()` 新增 `acceptUrl` 回调（默认全部接受）：`tryProbe` 跳过不在当前手机子网的保存/发现地址；`Ready` 写回候选时当前子网候选优先保留，旧网段地址仍保留给以后回到那个网络时使用（最多 4 个）。旧地址不会再出现在「正在连接」提示里，也不会浪费 1.5s/个的探测。 |
+| `Android/.../data/LanSweep.kt`（新增） | **TCP 兜底发现**：`discoverGateways()` 并行执行原 UDP 广播发现与同网段扫描。`scan()` 枚举本机每个局域网 IPv4 所在 /24 的 1..254（跳过本机，去重，上限 512 个），48 线程并发请求 `GET http://<ip>:8765/api/v1/health`（connect 300ms / read 500ms / 总上限 2.8s），只有 `name=="dsh-remote"` 且 `protocol==1` 才算命中；不携带令牌、不做写入。命中结果与 UDP 结果合并后交给 `GatewayResolver` 用配对令牌核对 `/server`。 |
+| `Android/.../MainActivity.kt` | 连接门解析改为 `LanSweep.discoverGateways(...)` 并传入 `acceptUrl = { NetAddress.isInAnySubnet(it, localSubnets) }`；网络回调记录 `lastNetworkSignature`，`onLinkPropertiesChanged` 的 IPv4 签名未变时直接忽略；新增 `gateway resolved ...` / `gateway resolve failed ...` 诊断日志。 |
+| `Android/.../service/NotificationWatchService.kt` | 网络回调同样按 IPv4 签名忽略伪 link-properties；后台重新发现改用 `LanSweep.discoverGateways(...)` 并传 `acceptUrl`，不再只依赖失效的 UDP。 |
+| `Android/.../ui/web/GateRetryPolicy.kt` | 重试上限 `30_000ms → 15_000ms`（4s → 8s → 15s）；电脑 Wi-Fi 恢复/重上线不一定会触发手机网络回调，需靠这轮重试发现，30s 体感太久。 |
+| 测试 | `GatewayResolverTest` +3（跳过跨网段候选直接用当前网段候选；全部旧地址跨网段时直接进入发现；不探测发现的跨网段地址）；`NetAddressTest` +3；新增 `LanSweepTest` 3（/24 枚举跳过本机、去重与 512 上限、无局域网接口返回空）；`ReconnectPolicyTest` 更新退避断言。 |
+
+### 3. 真机复现与回归（无线 adb，`192.168.0.122:44777`）
+
+| 项 | 结果 |
+|---|---|
+| 设备/版本 | Xiaomi 25060RK16C（`dali`），Android 16；安装前为 1.5（versionCode 6，12-19 17:07 安装）。 |
+| 1.6 复现（修复前逻辑 + 新子网过滤，未含 TCP 扫描） | 将保存的 `baseUrl` 从 `.133` 改为同网段不可达 `.254` 后冷启动：`.254` 探测超时 → `LanDiscovery discover start targets=255.255.255.255,192.168.0.255`，`sent=2 packets` → `discover done found=0`；16s 内 DataStore 仍为 `.254`，未恢复；通知服务持续重试 `.254`。同时复现了启动 1.5s 后 `network changed -> epoch=1` 的伪网络变化。 |
+| 1.7 真机 stale 测试 | 同样把 `baseUrl` 改为 `.254`、保留旧候选 `.2.37/.2.27/.2.20` 后冷启动：`network event link-properties ignored (ipv4 unchanged: 192.168.0.122/24)`（不再 epoch 抖动）；探测 `.254` 超时后进入并行发现，日志 `LanSweep: sweep done subnets=192.168.0.122/24 hosts=253 found=1 elapsed=1816ms urls=http://192.168.0.133:8765`；**启动后 +4.33s 自动写回 `baseUrl=http://192.168.0.133:8765`**（脚本在 DataStore 写回时即判定成功，随后 Gate.Ready 重建 WebView；旧地址 `.2.37/.2.27/.2.20` 再未被探测）。测试后已恢复原始配对数据（base `.133` + 原始候选），并清理 `/data/local/tmp` 测试文件。 |
+| 1.7 正常启动（恢复原始数据后） | `00:20:21.095` 注册回调 → `baseline (available)` → `link-properties ignored`；`gateway resolved base=http://192.168.0.133:8765 discovery=false changed=false`（约 0.2s）；`page start` → `page finish` 约 0.4s；通知服务 `sse connected` 并 `watch 1 sessions`；网关 `state.json` 中设备 `lastSeenAt` 正常刷新。 |
+| 渲染核对 | 真机截图（1.7 整页连接页）：`DSH 远程 / 正在查找电脑…` 中央 24dp 圆环渲染正确，无溢出（同一 `CircularProgressIndicator` 组件，`.size(24.dp)`）。重连胶囊的 14dp 修复为同类 `.size(14.dp)`，已编译进 1.7；未额外制造「已加载页面后断网」来截胶囊图（需临时启用 Windows 防火墙/中断用户正在用的 DSH，未做）。 |
+| 单测 | `gradlew testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；**62/62** 通过（DataUrl 5、Example 1、GatewayResolver 14、LanSweep 3、NetAddress 7、PairingParser 11、PreviewPolicy 5、ReconnectPolicy 7、WebNavPolicy 9）。 |
+| Host 回归（未改 Host 代码） | `host-selftest.mjs --offline` **41/41**；集成非写 **34/34**；线上 `/api/v1/health` version=0.2.5（Unchanged）。`--write` 仍未跑（避免打扰当前会话）。 |
+| 安装 | 真机通过无线调试 `adb -s 192.168.0.122:44777 install -r dist/dsh-remote-1.7.0-debug.apk` → **Success**；`dumpsys package` 核对 `versionCode=8 / versionName=1.7`，`lastUpdateTime=2026-12-20 00:19:01`。应用数据保留（DataStore 恢复为原始 `.133` 后启动正常）。 |
+
+### 4. APK 1.7
+
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 8 / versionName "1.7"`（applicationId / minSdk 26 / targetSdk 36 不变） |
+| 产物 | `dist/dsh-remote-1.7.0-debug.apk` **13,480,633 B**，SHA256 `A53122CEBB723558518E2EF84C8F8415A27280BE5F1675877D921611EA7832B0`（1.5/1.4/1.3/1.2/1.1/1.0 保留回滚；1.6 为真机诊断用临时构建，未保留） |
+| 状态 | **已通过无线调试安装到用户手机**（1.7 已在手机上运行） |
+
+### 5. 未验证 / 已知风险
+
+- 手机上的 UDP 广播发现何时/为何被丢包未在系统层定位（可能是路由器对定向广播的处理或 HyperOS 网络策略）：实测 `LanDiscovery.discover` 发 2 包、`found=0`，而 TCP 正常。1.7 不再依赖 UDP，改为 UDP + TCP 并行；UDP 路径保留。
+- TCP 扫描只覆盖手机所在 IPv4 接口的 **/24**（每接口 254 个地址，最多 512 个）；若路由器使用 /23 及更大子网且电脑与手机不在同一 /24，扫描可能漏掉，需要 UDP 或手动输入地址（常见家庭 Wi-Fi/手机热点均为 /24）。
+- 真机 stale 测试是把保存地址改成不可达来模拟换 IP，没有实际切换路由器/手机热点；后台 `NotificationWatchService` 的重新发现与前台共用同一 `LanSweep.discoverGateways` 逻辑，但未单独等 3 次失败后验证后台路径；物理断网、电脑休眠再唤醒、切换 Wi-Fi/热点、跨 /24 场景待后续实测。
+- 重连胶囊的 14dp 圆圈未在真机上截到实际显示状态（见渲染核对）；建议用户下次看到「正在连接」胶囊时确认是否正常，如仍有异样请发截图。
+- 本次用户手机上被中断的会话草稿在重装/重启后仍在输入框（1.7 截图核对），未发送任何消息。
+- 已安装的 1.7 是 debug 包；`versionCode 8` 大于 1.5 的 6，可直接覆盖升级，回滚 1.5 需先卸载（会清配对数据，需重新扫码）。

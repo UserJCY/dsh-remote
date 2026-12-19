@@ -155,7 +155,9 @@ internal fun GatewayReconnectBanner(
                     Text(stringResource(R.string.web_retry), style = MaterialTheme.typography.bodySmall)
                 }
             } else {
-                CircularProgressIndicator(modifier = Modifier.height(14.dp), strokeWidth = 2.dp)
+                // 必须是 size 而不是 height：Material3 的 CircularProgressIndicator 默认直径 40dp，
+                // 只约束高度会让它在 14dp 的槽里画出一个 40dp 的大圆（被裁切并盖住标题栏）。
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.padding(horizontal = 6.dp))
                 Text(
                     text = statusText,

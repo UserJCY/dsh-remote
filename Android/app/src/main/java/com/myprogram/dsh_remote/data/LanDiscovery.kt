@@ -9,6 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
@@ -178,5 +180,68 @@ object LanDiscovery {
             }
         }
         return targets.toList()
+    }
+
+    /**
+     * 当前手机所有已启用网络的 IPv4 接口地址（地址 + 前缀长度）。
+     *
+     * 重连解析只应探测与手机处于同一 IPv4 子网的保存地址：电脑以前在手机热点网段
+     * （192.168.2.x）的旧 IP，回到家里 Wi-Fi（192.168.0.x）后不可能直连。
+     */
+    fun localIpv4Subnets(context: Context): List<NetAddress.Ipv4Subnet> {
+        return collectIpv4Subnets(context, lanOnly = false)
+    }
+
+    /**
+     * 仅 Wi-Fi / 以太网 / USB 等局域网接口的 IPv4 子网（排除蜂窝网络）。
+     * 用于 HTTP 网段扫描，避免在移动数据网段做无意义的 254 个地址探测。
+     */
+    fun localLanIpv4Subnets(context: Context): List<NetAddress.Ipv4Subnet> {
+        return collectIpv4Subnets(context, lanOnly = true)
+    }
+
+    private fun collectIpv4Subnets(context: Context, lanOnly: Boolean): List<NetAddress.Ipv4Subnet> {
+        val result = LinkedHashSet<NetAddress.Ipv4Subnet>()
+        runCatching {
+            val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching
+            for (network in manager.allNetworks) {
+                if (lanOnly) {
+                    val caps = manager.getNetworkCapabilities(network) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
+                }
+                val props = manager.getLinkProperties(network) ?: continue
+                if (props.interfaceName?.startsWith("lo") == true) continue
+                for (linkAddress in props.linkAddresses) {
+                    val address = linkAddress.address
+                    if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                        val host = address.hostAddress ?: continue
+                        if (linkAddress.prefixLength in 1..30) {
+                            result.add(NetAddress.Ipv4Subnet(host, linkAddress.prefixLength))
+                        }
+                    }
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    /**
+     * 由 LinkProperties 生成 IPv4 地址签名（排序后的 `地址/前缀` 列表），用于过滤
+     * 系统在 DHCP 续租 / IPv6 RA / 路由变化时反复发送的 link-properties 回调。
+     */
+    fun ipv4Signature(props: LinkProperties?): String {
+        if (props == null) return ""
+        val parts = mutableListOf<String>()
+        runCatching {
+            for (linkAddress in props.linkAddresses) {
+                val address = linkAddress.address
+                if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                    val host = address.hostAddress ?: continue
+                    parts.add("$host/${linkAddress.prefixLength}")
+                }
+            }
+        }
+        return parts.sorted().joinToString(",")
     }
 }

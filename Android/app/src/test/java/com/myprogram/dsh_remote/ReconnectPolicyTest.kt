@@ -60,16 +60,16 @@ class ReconnectPolicyTest {
     // ---- 连接门自动重试退避 ----
 
     @Test
-    fun gateRetryBacksOffFromFourToThirtySeconds() {
+    fun gateRetryBacksOffFromFourToFifteenSeconds() {
         assertEquals(4_000L, GateRetryPolicy.delayMs(0))
         assertEquals(4_000L, GateRetryPolicy.delayMs(1))
         assertEquals(8_000L, GateRetryPolicy.delayMs(2))
-        assertEquals(16_000L, GateRetryPolicy.delayMs(3))
-        assertEquals(30_000L, GateRetryPolicy.delayMs(4))
-        assertEquals(30_000L, GateRetryPolicy.delayMs(20))
+        assertEquals(15_000L, GateRetryPolicy.delayMs(3))
+        assertEquals(15_000L, GateRetryPolicy.delayMs(4))
+        assertEquals(15_000L, GateRetryPolicy.delayMs(20))
         assertEquals(4, GateRetryPolicy.seconds(1))
         assertEquals(8, GateRetryPolicy.seconds(2))
-        assertEquals(30, GateRetryPolicy.seconds(99))
+        assertEquals(15, GateRetryPolicy.seconds(99))
     }
 
     // ---- 回复完成通知预览 ----

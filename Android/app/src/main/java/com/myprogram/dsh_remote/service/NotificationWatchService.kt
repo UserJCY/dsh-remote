@@ -22,6 +22,8 @@ import com.myprogram.dsh_remote.data.GatewayApi
 import com.myprogram.dsh_remote.data.GatewayException
 import com.myprogram.dsh_remote.data.GatewayResolver
 import com.myprogram.dsh_remote.data.LanDiscovery
+import com.myprogram.dsh_remote.data.LanSweep
+import com.myprogram.dsh_remote.data.NetAddress
 import com.myprogram.dsh_remote.data.PairingConfig
 import com.myprogram.dsh_remote.data.PairingStore
 import com.myprogram.dsh_remote.data.SsePolicy
@@ -118,6 +120,7 @@ class NotificationWatchService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkCallbackRegisteredAt = 0L
+    private var lastNetworkSignature: String? = null
 
     @Volatile
     private var networkCallbackPrimed = false
@@ -200,14 +203,22 @@ class NotificationWatchService : Service() {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    lastNetworkSignature = runCatching {
+                        LanDiscovery.ipv4Signature(manager.getLinkProperties(network))
+                    }.getOrDefault("")
                     onNetworkSignal("available")
                 }
 
                 override fun onLost(network: Network) {
+                    lastNetworkSignature = null
                     onNetworkSignal("lost")
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    // DHCP 续租 / IPv6 RA 也会回调：IPv4 地址没变时不需要断开健康的 SSE。
+                    val signature = LanDiscovery.ipv4Signature(linkProperties)
+                    if (networkCallbackPrimed && signature == lastNetworkSignature) return
+                    lastNetworkSignature = signature
                     onNetworkSignal("link-properties")
                 }
 
@@ -686,17 +697,21 @@ class NotificationWatchService : Service() {
             store.recent().filter { it.token != current.token }.take(3)
         }.getOrDefault(emptyList())
         Log.i(TAG, "background rediscovery start base=${current.baseUrl}")
+        val localSubnets = runCatching { LanDiscovery.localIpv4Subnets(applicationContext) }
+            .getOrDefault(emptyList())
+        val acceptUrl: (String) -> Boolean = { url -> NetAddress.isInAnySubnet(url, localSubnets) }
         val result = runCatching {
             GatewayResolver.resolve(
                 saved = current,
                 knownPairings = recent,
                 discover = {
-                    LanDiscovery.discover(
+                    LanSweep.discoverGateways(
                         applicationContext,
                         REDISCOVER_UDP_TIMEOUT_MS,
                         REDISCOVER_UDP_GRACE_MS,
                     )
                 },
+                acceptUrl = acceptUrl,
             )
         }.getOrNull()
         return when (result) {
