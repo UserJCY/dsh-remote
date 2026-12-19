@@ -17,7 +17,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const DEFAULT_ASAR = path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar')
+const DEFAULT_ASAR = (() => {
+  if (process.env.DSH_ASAR) return process.env.DSH_ASAR
+  const candidates = [
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DeepSeek Harness', 'resources', 'app.asar'),
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar'),
+  ]
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0]
+})()
 
 /**
  * Read the ASAR header and return the entry tree plus the data offset.
@@ -70,7 +77,9 @@ try {
   for (const bundle of bundles) {
     const buffer = Buffer.alloc(bundle.size)
     fs.readSync(fd, buffer, 0, bundle.size, dataOffset + Number(bundle.offset))
-    const text = buffer.toString('utf8')
+    // DeepSeek Harness 0.3 client bundles are UTF-16LE; legacy ones are UTF-8.
+    const utf16 = (buffer[0] === 0xff && buffer[1] === 0xfe) || buffer.subarray(0, Math.min(64, buffer.length)).includes(0)
+    const text = buffer.toString(utf16 ? 'utf16le' : 'utf8')
     for (const needle of needles) {
       let index = text.indexOf(needle)
       while (index !== -1) {

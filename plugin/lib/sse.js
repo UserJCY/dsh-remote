@@ -85,6 +85,16 @@ export class SseHub {
    * @returns {SseConnection} the connection.
    */
   attach(req, res, meta = {}) {
+    // A long-lived SSE stream must be exempt from any socket idle timeout: if
+    // the event loop stalls past it, Node emits 'timeout' on this socket and a
+    // generic server handler could destroy a healthy stream. Clear it for this
+    // socket and keep the TCP pipe responsive for heartbeats.
+    const socket = res.socket
+    if (socket !== undefined && socket !== null) {
+      if (typeof socket.setTimeout === 'function') socket.setTimeout(0)
+      if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true)
+      if (typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, 30_000)
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',

@@ -39,11 +39,40 @@ import { DiscoveryService } from './discovery.js'
 import { GatewayError, toGatewayError } from './errors.js'
 import { guessMime, truncateText } from './transcript.js'
 
+/** Whole-request receipt budget (big uploads on slow Wi-Fi included). */
+export const GATEWAY_REQUEST_TIMEOUT_MS = 30 * 60_000
+
+/** Time allowed to receive complete request headers (slowloris guard). */
+export const GATEWAY_HEADERS_TIMEOUT_MS = 60_000
+
+/** Idle keep-alive socket lifetime; Node closes these quietly without a timeout event. */
+export const GATEWAY_KEEP_ALIVE_TIMEOUT_MS = 65_000
+
+/**
+ * Configure HTTP-level timeouts WITHOUT a socket idle timeout.
+ *
+ * `server.setTimeout(ms)` + a destroying `timeout` listener also applies to SSE
+ * response sockets: after a >60s event-loop stall the heartbeat cannot be
+ * written, Node queues the timeout, and the handler kills a healthy stream as
+ * soon as the loop recovers. Ordinary requests keep Node's request/headers
+ * budgets instead (slow header and slow body protection), which do not govern
+ * response streaming, so downloads / uploads / long previews are unaffected.
+ * `SseHub.attach` additionally clears any per-socket timeout explicitly.
+ * @param {import('node:http').Server} server HTTP server.
+ * @returns {void}
+ */
+export function configureGatewayTimeouts(server) {
+  server.requestTimeout = GATEWAY_REQUEST_TIMEOUT_MS
+  server.headersTimeout = GATEWAY_HEADERS_TIMEOUT_MS
+  server.keepAliveTimeout = GATEWAY_KEEP_ALIVE_TIMEOUT_MS
+  server.setTimeout(0)
+}
+
 /** Wire protocol version. */
 export const PROTOCOL_VERSION = 1
 
 /** Plugin version shown to clients (kept in sync with package.json). */
-export const PLUGIN_VERSION = '0.2.4'
+export const PLUGIN_VERSION = '0.2.5'
 
 /** Cookie carrying the browser-session token for the mobile web UI. */
 const TOKEN_COOKIE = 'dsh_remote_token'
@@ -233,15 +262,9 @@ export class Gateway {
         // Already gone.
       }
     })
-    server.setTimeout(60_000)
-    server.on('timeout', (socket) => {
-      this.log('warn', `[dsh-remote] client timeout peer=${socket?.remoteAddress ?? '?'} type=socket-timeout`)
-      try {
-        socket.destroy()
-      } catch {
-        // Already gone.
-      }
-    })
+    // HTTP-level request budgets only; no socket idle timeout (see
+    // configureGatewayTimeouts). SSE attaches also clear any socket timeout.
+    configureGatewayTimeouts(server)
     this.server = server
     const hosts = this.config.bind === '127.0.0.1' ? ['127.0.0.1'] : ['0.0.0.0']
     let lastError

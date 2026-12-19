@@ -34,9 +34,6 @@ import com.myprogram.dsh_remote.R
 import com.myprogram.dsh_remote.data.GatewayResolver
 import kotlinx.coroutines.delay
 
-/** 连接阶段的自动重试间隔（秒），失败页倒计时用。 */
-private const val AUTO_RETRY_SECONDS = 4
-
 /** 连接阶段（启动 / 断线后重连）的整页状态。 */
 @Composable
 internal fun GatewayCheckingScreen(statusText: String) {
@@ -68,11 +65,12 @@ internal fun GatewayCheckingScreen(statusText: String) {
 @Composable
 internal fun GatewayFailureScreen(
     failure: GatewayResolver.Result.Failed,
+    autoRetrySeconds: Int,
     onRetry: () -> Unit,
     onRepair: () -> Unit,
 ) {
-    var seconds by remember(failure) { mutableIntStateOf(AUTO_RETRY_SECONDS) }
-    LaunchedEffect(failure) {
+    var seconds by remember(failure, autoRetrySeconds) { mutableIntStateOf(autoRetrySeconds) }
+    LaunchedEffect(failure, autoRetrySeconds) {
         while (seconds > 0) {
             delay(1_000)
             seconds -= 1

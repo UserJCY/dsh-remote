@@ -10,12 +10,15 @@
  *   store) with no DSH.
  *
  * Options: `--base <url>`, `--token <token>`, `--write` (also create a real
- * session, send one prompt and clean it up), `--offline`, `--timeout <ms>`.
+ * session, send one prompt and clean it up), `--offline`, `--timeout <ms>`,
+ * `--soak-sse [seconds]` (hold one real SSE stream for a long-run stability
+ * check; default 160s; does not run the other suites).
  * Exit code 0 = every check passed.
  */
 import assert from 'node:assert/strict'
 import dgram from 'node:dgram'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -115,6 +118,20 @@ const BASE = (option('base') ?? 'http://127.0.0.1:8765').replace(/\/$/, '')
 const WRITE = argv.includes('--write')
 const OFFLINE = argv.includes('--offline')
 const TIMEOUT_MS = Number(option('timeout') ?? 20_000)
+/**
+ * Optional `--soak-sse [seconds]` long-run SSE hold (default 160s).
+ * @returns {number} hold seconds; 0 = disabled.
+ */
+function soakSseSeconds() {
+  const inline = argv.find((arg) => arg.startsWith('--soak-sse='))
+  if (inline !== undefined) return Math.max(1, Math.floor(Number(inline.slice('--soak-sse='.length)) || 160))
+  if (argv.includes('--soak-sse')) {
+    const raw = option('soak-sse')
+    return Math.max(1, Math.floor(Number(raw === undefined || raw === '' ? 160 : raw) || 160))
+  }
+  return 0
+}
+const SOAK_SSE_SECONDS = soakSseSeconds()
 
 /** @type {{name: string, ok: boolean, detail: string}[]} */
 const results = []
@@ -1063,6 +1080,31 @@ async function offlineSuite() {
     assert.ok(page.items.length >= 2, 'subagent history renders through the subagent address')
     return 'readOnly true subagent + writable seeded child + addresses'
   })
+  await check('subagent agent-message initial tasks are not shown as human prompts (DSH 0.3)', async () => {
+    const { foldTranscript } = await import(new URL('../plugin/lib/transcript.js', import.meta.url).href)
+    const events = [
+      ev(1, 'user/message', {
+        message: {
+          role: 'user',
+          content: [{ type: 'text', text: '设计一个视觉小说角色' }],
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' },
+        },
+      }, { surfaceOp: 'append' }),
+      ev(2, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '收到，开始设计。' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      }),
+    ]
+    const folded = foldTranscript(events, { sessionId: 'child', notices: 'essential' })
+    assert.equal(folded.items.some((item) => item.role === 'user'), false, 'agent-message is not a human user item')
+    assert.ok(folded.items.some((item) => item.role === 'assistant'), 'assistant output still renders')
+    assert.equal(folded.lastRole, 'assistant')
+    assert.equal(folded.preview, '收到，开始设计。')
+    const all = foldTranscript(events, { sessionId: 'child', notices: 'all' })
+    assert.equal(all.items.some((item) => item.role === 'user'), false, 'even notices:all keeps it out of user role')
+    return 'agent-message relay ignored as human prompt; assistant folding intact'
+  })
 
   group('offline: context, composer & commands')
   await check('contextOf prefers TokenMeter projections', async () => {
@@ -1313,6 +1355,86 @@ async function offlineSuite() {
     return `validation ok; admitted ${executed[0]}`
   })
 
+  group('offline: SSE socket timeout immunity')
+  await check('SSE attaches survive a server-level socket idle timeout', async () => {
+    const { SseHub } = await import(new URL('../plugin/lib/sse.js', import.meta.url).href)
+    const hub = new SseHub({ heartbeatMs: 60, logger: () => {} })
+    let timedOut = 0
+    const server = http.createServer((req, res) => {
+      if (req.url === '/events') hub.attach(req, res, {})
+      else {
+        res.writeHead(204)
+        res.end()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    server.setTimeout(150)
+    server.on('timeout', (socket) => {
+      timedOut += 1
+      socket.destroy()
+    })
+    const port = server.address().port
+    const controller = new AbortController()
+    let reading
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/events`, { signal: controller.signal })
+      assert.equal(response.status, 200)
+      assert.match(String(response.headers.get('content-type')), /text\/event-stream/)
+      const reader = response.body.getReader()
+      let pings = 0
+      let closed = false
+      const decoder = new TextDecoder()
+      let buffer = ''
+      reading = (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) {
+              closed = true
+              return
+            }
+            buffer += decoder.decode(value, { stream: true })
+            let split
+            while ((split = buffer.indexOf('\n\n')) !== -1) {
+              const frame = buffer.slice(0, split)
+              buffer = buffer.slice(split + 2)
+              if (frame.includes('event: ping')) pings += 1
+            }
+          }
+        } catch {
+          // Cleanup aborts the stream.
+        }
+      })()
+      await new Promise((resolve) => setTimeout(resolve, 800)) // > 5× the 150ms socket timeout
+      assert.equal(closed, false, 'SSE stream survived past the socket idle timeout')
+      assert.equal(timedOut, 0, 'no socket timeout fired for the SSE socket')
+      assert.ok(pings >= 3, `heartbeat pings kept flowing (got ${pings})`)
+      controller.abort()
+      await reading
+      return `${pings} pings over 800ms; 150ms socket timeout fired ${timedOut}×`
+    } finally {
+      controller.abort()
+      if (reading !== undefined) await reading.catch(() => {})
+      hub.dispose()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+  await check('gateway timeout policy uses HTTP request budgets, not socket idle timeout', async () => {
+    const gateway = await import(new URL('../plugin/lib/gateway.js', import.meta.url).href)
+    const server = http.createServer()
+    try {
+      assert.equal(typeof gateway.configureGatewayTimeouts, 'function')
+      gateway.configureGatewayTimeouts(server)
+      assert.equal(server.timeout, 0, 'no socket idle timeout')
+      assert.ok(server.requestTimeout >= 10 * 60_000, 'whole-request receipt budget covers slow big uploads')
+      assert.ok(server.headersTimeout > 0 && server.headersTimeout <= server.requestTimeout)
+      assert.ok(server.keepAliveTimeout > 0)
+      return `requestTimeout=${server.requestTimeout}ms headersTimeout=${server.headersTimeout}ms keepAliveTimeout=${server.keepAliveTimeout}ms socketTimeout=${server.timeout}`
+    } finally {
+      server.close()
+    }
+  })
+
   group('offline: list grouping fallback')
   await check('sessions group by cwd when the registry is empty', async () => {
     const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
@@ -1340,6 +1462,72 @@ async function offlineSuite() {
     assert.equal(s3.cwd, 'D:\\proj\\alpha')
     assert.equal(s3.workspaceId, 'dir:D:\\proj\\alpha')
     return snapshot.workspaces.map((workspace) => `${workspace.title}(${workspace.sessionIds.length})`).join(' ')
+  })
+  await check('registered workspaces absorb strays into one ungrouped group (DSH 0.3)', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    const service = new SessionService({
+      bridge: { defaultModel: () => null, sandboxWorkspaceRoot: () => undefined },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    store.workspaces.items = [
+      { workspaceId: 'ws-alpha', title: 'alpha', path: 'D:\\proj\\alpha', sessionIds: ['a1', 'a2', 'ghost'] },
+      { workspaceId: 'ws-beta', title: 'beta', path: 'D:\\proj\\beta', sessionIds: ['b1'] },
+    ]
+    store.workspaces.pinned.add('a2')
+    store.upsertSummary({ sessionId: 'a1', updatedAt: 100, running: false, blank: false, cwd: 'D:\\proj\\alpha' })
+    store.upsertSummary({ sessionId: 'a2', updatedAt: 50, running: false, blank: false, cwd: 'D:\\proj\\alpha' })
+    store.upsertSummary({ sessionId: 'b1', updatedAt: 90, running: false, blank: false, cwd: 'D:\\proj\\beta' })
+    // Strays share registered cwds: with a registry they must go to 未分组,
+    // never to a second same-named cwd group.
+    store.upsertSummary({ sessionId: 'stray1', updatedAt: 300, running: false, blank: false, cwd: 'D:\\proj\\alpha' })
+    store.upsertSummary({ sessionId: 'stray2', updatedAt: 200, running: false, blank: false, cwd: 'D:\\proj\\beta' })
+    store.upsertSummary({ sessionId: 'stray3', updatedAt: 10, running: false, blank: false })
+    const snapshot = await service.buildList()
+    assert.deepEqual(snapshot.workspaces.map((workspace) => workspace.title), ['alpha', 'beta', '未分组'])
+    assert.deepEqual(snapshot.workspaces[0].sessionIds, ['a2', 'a1'], 'pinned first, then updatedAt')
+    assert.deepEqual(snapshot.workspaces[1].sessionIds, ['b1'])
+    const ungrouped = snapshot.workspaces[2]
+    assert.equal(ungrouped.id, null)
+    assert.equal(ungrouped.path, null)
+    assert.equal(ungrouped.title, '未分组')
+    assert.deepEqual(ungrouped.sessionIds, ['stray1', 'stray2', 'stray3'], 'stray order: pinned-first then updatedAt')
+    assert.equal(snapshot.workspaces.filter((workspace) => workspace.id === null).length, 1, 'one ungrouped group')
+    assert.equal(snapshot.workspaces.some((workspace) => String(workspace.id).startsWith('dir:')), false, 'no cwd fallback groups while registered workspaces exist')
+    const grouped = snapshot.workspaces.flatMap((workspace) => workspace.sessionIds)
+    assert.equal(grouped.length, snapshot.sessions.length, 'every session grouped exactly once')
+    assert.equal(new Set(grouped).size, grouped.length, 'no duplicate session ids')
+    assert.deepEqual([...grouped].sort(), ['a1', 'a2', 'b1', 'stray1', 'stray2', 'stray3'], 'no session lost')
+    assert.equal(snapshot.sessions.find((session) => session.id === 'stray1').workspaceId, null, 'stray summary workspaceId is null')
+    assert.equal(snapshot.sessions.find((session) => session.id === 'a1').workspaceId, 'ws-alpha')
+    return `alpha(${snapshot.workspaces[0].sessionIds.length}) beta(${snapshot.workspaces[1].sessionIds.length}) 未分组(${ungrouped.sessionIds.length})`
+  })
+  await check('side-origin conversations stay out of the sidebar list', async () => {
+    const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
+    const { SessionService } = await import(new URL('../plugin/lib/sessions.js', import.meta.url).href)
+    const store = new GatewayStore({ emit: () => {} })
+    const service = new SessionService({
+      bridge: { defaultModel: () => null, sandboxWorkspaceRoot: () => undefined },
+      store,
+      interactions: { pendingFor: () => ({ approvals: [], questions: [] }) },
+      token: () => 'selftest-token',
+      logger: () => {},
+    })
+    store.workspaces.items = [{ workspaceId: 'ws-1', title: 'alpha', path: 'D:\\proj\\alpha', sessionIds: ['a1', 'side1'] }]
+    store.upsertSummary({ sessionId: 'a1', updatedAt: 100, running: false, blank: false, cwd: 'D:\\proj\\alpha' })
+    store.upsertSummary({ sessionId: 'side1', updatedAt: 999, running: false, blank: false, cwd: 'D:\\proj\\alpha', origin: 'side', parentSessionId: 'a1' })
+    store.upsertSummary({ sessionId: 'side-stray', updatedAt: 999, running: false, blank: false, cwd: 'D:\\proj\\alpha', origin: 'side', parentSessionId: 'a1' })
+    const snapshot = await service.buildList()
+    assert.deepEqual(snapshot.sessions.map((session) => session.id), ['a1'])
+    assert.deepEqual(snapshot.workspaces[0].sessionIds, ['a1'], 'side rows are not counted as workspace members')
+    assert.equal(snapshot.workspaces.some((workspace) => (workspace.sessionIds ?? []).includes('side-stray')), false)
+    const archivedView = await service.buildList({ archived: true })
+    assert.equal(archivedView.sessions.some((session) => session.id === 'side1' || session.id === 'side-stray'), false, 'side rows stay hidden in archived view too')
+    return 'origin=side excluded (desktop sessionVisible parity)'
   })
   await check('authoritative title/model beat stale projection hints', async () => {
     const { GatewayStore } = await import(new URL('../plugin/lib/store.js', import.meta.url).href)
@@ -1542,14 +1730,27 @@ async function integrationSuite() {
       }
       assert.equal(session.id, order[index], `sessions[${index}] matches grouped order`)
       assert.ok(session.workspaceId === null || typeof session.workspaceId === 'string')
-      if (typeof session.cwd === 'string' && session.cwd !== '') {
-        assert.equal(typeof session.workspaceId, 'string', `session ${session.id} with cwd must be grouped`)
-      }
+      const owner = snapshot.workspaces.find((workspace) => workspace.sessionIds.includes(session.id))
+      assert.ok(owner !== undefined, `session ${session.id} belongs to a group`)
+      assert.equal(session.workspaceId, owner.id, `workspaceId matches its owning group (${String(owner.id)})`)
       if (typeof session.lastPreview === 'string') {
         assert.ok(!/\*\*|\]\(|```|^\s*\|/m.test(session.lastPreview), `preview is plain text: ${session.lastPreview.slice(0, 80)}`)
       }
     }
-    return `${snapshot.workspaces.length} workspaces, ${snapshot.sessions.length} sessions, rev=${snapshot.rev}`
+    const registeredGroups = snapshot.workspaces.filter((workspace) => workspace.id !== null && String(workspace.id).startsWith('dir:') === false)
+    const dirGroups = snapshot.workspaces.filter((workspace) => String(workspace.id).startsWith('dir:'))
+    const ungroupedGroups = snapshot.workspaces.filter((workspace) => workspace.id === null)
+    assert.ok(ungroupedGroups.length <= 1, 'at most one ungrouped group')
+    if (registeredGroups.length > 0) {
+      // DSH 0.3 desktop `groupByWorkspace`: registered Workspaces + one 未分组
+      // group; cwd `dir:` groups are fallback-only (empty registry).
+      assert.equal(dirGroups.length, 0, 'registered workspaces suppress cwd fallback groups')
+      for (const group of ungroupedGroups) {
+        assert.equal(group.title, '未分组')
+        assert.equal(group.path, null)
+      }
+    }
+    return `${snapshot.workspaces.length} groups (${registeredGroups.length} registered, ${dirGroups.length} dir, ${ungroupedGroups.length} ungrouped), ${snapshot.sessions.length} sessions, rev=${snapshot.rev}`
   })
   let target
   await check('select a real session', async () => {
@@ -2137,12 +2338,83 @@ async function integrationSuite() {
   sse?.close()
 }
 
+/**
+ * Long-run SSE soak: hold one real `/api/v1/events` stream open and verify it
+ * survives past the legacy 60s socket timeout with heartbeats still arriving.
+ * Run after a reload on the real gateway: `node tools/host-selftest.mjs --soak-sse 160`.
+ * @param {number} seconds hold duration.
+ * @returns {Promise<void>} resolves after reporting.
+ */
+async function soakSseSuite(seconds) {
+  group(`SSE soak (${String(seconds)}s)`)
+  await check(`GET /api/v1/events stays connected for ${String(seconds)}s`, async () => {
+    const startedAt = Date.now()
+    const controller = new AbortController()
+    const response = await fetch(`${BASE}/api/v1/events`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+      signal: controller.signal,
+    })
+    assert.equal(response.status, 200, `SSE status ${response.status}`)
+    assert.match(String(response.headers.get('content-type')), /text\/event-stream/)
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let pings = 0
+    let otherEvents = 0
+    let lastPingAt = 0
+    let maxPingGap = 0
+    let closedAt = 0
+    const reading = (async () => {
+      try {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) {
+            if (closedAt === 0) closedAt = Date.now()
+            return
+          }
+          buffer += decoder.decode(value, { stream: true })
+          let split
+          while ((split = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, split)
+            buffer = buffer.slice(split + 2)
+            let event = 'message'
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) event = line.slice(6).trim()
+            }
+            const now = Date.now()
+            if (event === 'ping') {
+              if (lastPingAt !== 0) maxPingGap = Math.max(maxPingGap, now - lastPingAt)
+              lastPingAt = now
+              pings += 1
+            } else {
+              otherEvents += 1
+            }
+          }
+        }
+      } catch {
+        // Abort after the hold window ends lands here.
+      }
+    })()
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000))
+    const aliveAtDeadline = closedAt === 0
+    controller.abort()
+    await reading.catch(() => {})
+    assert.ok(aliveAtDeadline, `SSE closed before the hold window ended (after ${((closedAt - startedAt) / 1000).toFixed(1)}s)`)
+    const expectedPings = seconds >= 30 ? Math.max(1, Math.floor(seconds / 15) - 2) : 0
+    assert.ok(pings >= expectedPings, `expected ≥${expectedPings} ping frames, got ${pings}`)
+    assert.ok(otherEvents >= 2, `hello + opening sessions frames arrived (got ${otherEvents} non-ping frames)`)
+    assert.ok(maxPingGap === 0 || maxPingGap <= 45_000, `max ping gap ${maxPingGap}ms must stay under the 45s client read timeout`)
+    return `alive ${((Date.now() - startedAt) / 1000).toFixed(1)}s, pings=${pings}, otherEvents=${otherEvents}, maxPingGap=${maxPingGap}ms`
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
 try {
-  if (OFFLINE) await offlineSuite()
+  if (SOAK_SSE_SECONDS > 0) await soakSseSuite(SOAK_SSE_SECONDS)
+  else if (OFFLINE) await offlineSuite()
   else await integrationSuite()
 } catch (error) {
   fail('suite aborted', error)

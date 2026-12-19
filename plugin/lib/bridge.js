@@ -34,6 +34,8 @@ export const OPTIONAL_SERVICES = Object.freeze([
   'sandboxPolicy',
   'commands',
   'sessionSkillCatalog',
+  'settingsController',
+  'modelController',
 ])
 
 /** Core services the gateway cannot serve sessions without. */
@@ -377,11 +379,45 @@ export class DshBridge {
 
   /**
    * Read the Host model catalog.
+   *
+   * DSH 0.3 moved the catalog into the `models` Remote namespace: the
+   * `ModelController` mounted by `dsh-api-settings-controller` exposes
+   * `catalog()` returning `{default, routableProviders, groups, failures}` and
+   * `sessionController.modelCatalog()` is gone. Both the new controller(s) and
+   * the legacy method are tried so the gateway keeps working across the rename.
+   * @param {AbortSignal} [signal] cancellation.
    * @returns {Promise<object>} `{default, routableProviders, groups, failures}`.
    */
-  async modelCatalog() {
-    const controller = this.require('sessionController')
-    return await controller.modelCatalog()
+  async modelCatalog(signal) {
+    let lastError
+    const candidates = [
+      ['modelController', this.services.get('modelController') ?? this.lookup('modelController')],
+      ['settingsController', this.services.get('settingsController') ?? this.lookup('settingsController')],
+    ]
+    for (const [name, service] of candidates) {
+      if (service === undefined || service === null || typeof service.catalog !== 'function') continue
+      try {
+        const catalog = await service.catalog(signal)
+        if (catalog !== null && typeof catalog === 'object' && Array.isArray(catalog.groups)) {
+          if (Array.isArray(catalog.failures) && catalog.failures.length > 0) {
+            this.log('warn', `[dsh-remote] model catalog (${name}) reports ${catalog.failures.length} provider failure(s): ${catalog.failures.map((failure) => String(failure?.id ?? '?')).join(', ')}`)
+          }
+          return catalog
+        }
+        lastError = new Error(`${name}.catalog() returned no groups array`)
+      } catch (error) {
+        lastError = error
+        this.log('warn', `[dsh-remote] model catalog via ${name}.catalog() failed: ${String(error)}`)
+      }
+    }
+    const legacy = this.services.get('sessionController') ?? this.lookup('sessionController')
+    if (legacy !== undefined && legacy !== null && typeof legacy.modelCatalog === 'function') {
+      return await legacy.modelCatalog()
+    }
+    const detail = lastError === undefined
+      ? 'no modelController.catalog(), settingsController.catalog() or sessionController.modelCatalog() is available'
+      : String(lastError?.message ?? lastError)
+    throw new GatewayError(503, 'unavailable', `model catalog is unavailable: ${detail}`)
   }
 
   /**

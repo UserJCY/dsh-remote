@@ -6,12 +6,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -98,8 +102,8 @@ class MainActivity : ComponentActivity(), BridgeHost {
         /** 发现到第一台电脑后再多等一会，兼顾「连得快」和「收齐同网段的其它电脑」。 */
         private const val DISCOVERY_GRACE_MS = 600L
 
-        /** 网络切换抖动去抖。 */
-        private const val NETWORK_DEBOUNCE_MS = 3_000L
+        /** 网络切换抖动去抖（trailing debounce：最后一次回调后静默这么久才触发一次）。 */
+        private const val NETWORK_DEBOUNCE_MS = 1_500L
     }
 
     lateinit var store: PairingStore
@@ -129,15 +133,28 @@ class MainActivity : ComponentActivity(), BridgeHost {
     var networkEpoch: Int by mutableStateOf(0)
         private set
 
-    private var lastNetworkChangeAt = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallbackPrimed = false
+    private val networkChangeRunnable = Runnable {
+        networkEpoch += 1
+        Log.i(TAG, "network changed -> epoch=$networkEpoch")
+    }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            noteNetworkChanged()
+            onNetworkEvent("available")
         }
 
         override fun onLost(network: Network) {
-            noteNetworkChanged()
+            onNetworkEvent("lost")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            // 同一 Wi-Fi 下 DHCP 续租换 IP 时也会回调，地址可能已变
+            onNetworkEvent("link-properties")
+        }
+
+        override fun onUnavailable() {
+            onNetworkEvent("unavailable")
         }
     }
 
@@ -238,7 +255,14 @@ class MainActivity : ComponentActivity(), BridgeHost {
         super.onResume()
         appResumed = true
         watchRunning = NotificationWatchService.isRunning
-        lifecycleScope.launch { notificationsEnabled = store.notificationsEnabled() }
+        lifecycleScope.launch {
+            notificationsEnabled = store.notificationsEnabled()
+            // 被系统/厂商省电清理后回到 App：若通知服务本应运行，立即自愈重启
+            // （401 配对失效由 NotificationWatchService.isAuthRejected 拦住，等待重新配对）
+            if (config != null && notificationsEnabled && !NotificationWatchService.isRunning) {
+                maybeStartWatch()
+            }
+        }
     }
 
     override fun onPause() {
@@ -247,6 +271,7 @@ class MainActivity : ComponentActivity(), BridgeHost {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(networkChangeRunnable)
         runCatching {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
         }
@@ -263,19 +288,24 @@ class MainActivity : ComponentActivity(), BridgeHost {
         }
     }
 
-    /** 去抖后通知 Web 页网络变了（避免信号强弱/短暂抖动触发重复探测）。 */
-    private fun noteNetworkChanged() {
-        val now = SystemClock.elapsedRealtime()
-        // 注册回调时会立刻回调一次当前网络：那只是基线，不算「网络变了」。
-        if (!networkCallbackPrimed) {
-            networkCallbackPrimed = true
-            lastNetworkChangeAt = now
-            return
+    /**
+     * 网络回调在 Connectivity 线程触发，统一切到主线程处理：
+     * - 第一次回调只当作基线（离线启动时可能是 onUnavailable，之后 onAvailable 才算变化）；
+     * - 之后的 available/lost/link-properties 用 trailing 去抖合并（Wi-Fi 切换会连发多个回调），
+     *   静默 [NETWORK_DEBOUNCE_MS] 后只让 networkEpoch +1 一次。
+     */
+    private fun onNetworkEvent(reason: String) {
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            if (!networkCallbackPrimed) {
+                networkCallbackPrimed = true
+                Log.i(TAG, "network callback baseline ($reason)")
+                return@runOnUiThread
+            }
+            mainHandler.removeCallbacks(networkChangeRunnable)
+            mainHandler.postDelayed(networkChangeRunnable, NETWORK_DEBOUNCE_MS)
+            Log.i(TAG, "network event $reason (debounced)")
         }
-        if (now - lastNetworkChangeAt < NETWORK_DEBOUNCE_MS) return
-        lastNetworkChangeAt = now
-        Log.i(TAG, "network changed")
-        runOnUiThread { networkEpoch += 1 }
     }
 
     // ---- Compose 内容 ----
@@ -429,13 +459,15 @@ class MainActivity : ComponentActivity(), BridgeHost {
     }
 
     private suspend fun applyPairing(cfg: PairingConfig) {
+        // 换令牌（重新扫码/令牌轮换）时旧 cookie 已失效：清掉让新 WebView 用新 token 重新种 cookie
+        clearWebCookiesIfTokenChanged(config?.token, cfg.token)
         store.saveActive(cfg)
         deviceIdCache = cfg.deviceId
         deviceNameCache = cfg.deviceName
         config = cfg
         screen = Screen.Web(cfg)
         Log.i(TAG, "paired hostName=${cfg.hostName ?: "-"} base=${cfg.baseUrl} device=${cfg.deviceName}")
-        maybeStartWatch()
+        reconnectWatchForGatewayChange()
     }
 
     // ---- 网关解析 / 断线重连 ----
@@ -481,6 +513,7 @@ class MainActivity : ComponentActivity(), BridgeHost {
     /** 采纳重新发现到的地址：写回存储、更新配对信息、让后台通知服务重连。 */
     private suspend fun adoptGateway(cfg: PairingConfig) {
         val previous = config
+        clearWebCookiesIfTokenChanged(previous?.token, cfg.token)
         // 调用方（Web 页）可能因 config 变化在同一帧被取消重建：写盘用 NonCancellable 保证地址一定落盘。
         withContext(NonCancellable) { store.saveActive(cfg) }
         deviceIdCache = cfg.deviceId
@@ -492,10 +525,9 @@ class MainActivity : ComponentActivity(), BridgeHost {
             "gateway adopted base=${cfg.baseUrl} host=${cfg.hostName ?: "-"} " +
                 "candidates=${cfg.candidateUrls.size} tokenChanged=${previous?.token != cfg.token}",
         )
-        // 后台通知服务可能还挂在旧地址上，重启一次让它立刻改用新地址。
-        runCatching { NotificationWatchService.stop(this@MainActivity) }
-        watchRunning = false
-        maybeStartWatch()
+        // 后台通知服务可能还挂在旧地址/旧令牌上：ACTION_RECONNECT 让它立刻改用新配置重新建连
+        // （不再用 stop()+start()：二者异步竞态可能让 onDestroy 取消刚启动的新 watchLoop）。
+        reconnectWatchForGatewayChange()
         val address = GatewayResolver.addressLabel(cfg.baseUrl)
         val message = if (previous != null && previous.token != cfg.token) {
             getString(R.string.gate_adopted_computer, cfg.hostName ?: address, address)
@@ -503,6 +535,20 @@ class MainActivity : ComponentActivity(), BridgeHost {
             getString(R.string.gate_adopted, address)
         }
         Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * 令牌变化时清理 WebView 的 cookie：WebView 的 `buildLoadUrl` 只有在没有 cookie 时才会带
+     * `?token=` 重新种 cookie；不清掉旧令牌留下的失效 cookie 会导致同地址重新配对后一直 401。
+     */
+    private fun clearWebCookiesIfTokenChanged(previousToken: String?, newToken: String) {
+        if (previousToken != null && previousToken != newToken) {
+            runCatching {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            Log.i(TAG, "webview cookies cleared after token change")
+        }
     }
 
     fun disconnectPairing() {
@@ -540,7 +586,13 @@ class MainActivity : ComponentActivity(), BridgeHost {
     }
 
     private fun maybeStartWatch() {
-        if (config == null || !notificationsEnabled) return
+        val cfg = config ?: return
+        if (!notificationsEnabled) return
+        if (NotificationWatchService.isAuthRejected(cfg.token)) {
+            // 该令牌已被网关 401 拒绝：不要自动重试/重复弹配对失效通知，等待重新配对或显式开启
+            Log.i(TAG, "notification watch skipped: token rejected until re-pair")
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -551,6 +603,29 @@ class MainActivity : ComponentActivity(), BridgeHost {
             NotificationWatchService.start(this)
             watchRunning = true
         } catch (_: Exception) {
+            watchRunning = NotificationWatchService.isRunning
+        }
+    }
+
+    /**
+     * 配对地址/令牌更新后让通知服务用新配置重连：
+     * 服务在跑 → 立刻断开旧 SSE；不在跑（被清理/首次开启）→ 顺便拉起。
+     */
+    private fun reconnectWatchForGatewayChange() {
+        val cfg = config ?: return
+        if (!notificationsEnabled) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            NotificationWatchService.clearAuthRejected()
+            NotificationWatchService.reconnect(this)
+            watchRunning = true
+        } catch (e: Exception) {
+            Log.w(TAG, "notification watch reconnect failed: ${e.javaClass.simpleName}: ${e.message}")
             watchRunning = NotificationWatchService.isRunning
         }
     }
@@ -582,6 +657,7 @@ class MainActivity : ComponentActivity(), BridgeHost {
             store.setNotificationsEnabled(true)
             notificationsEnabled = true
             try {
+                NotificationWatchService.clearAuthRejected()
                 NotificationWatchService.start(this@MainActivity)
                 watchRunning = true
                 Log.i(TAG, "notification watch start requested requestId=$requestId")

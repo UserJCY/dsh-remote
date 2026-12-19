@@ -27,7 +27,6 @@ object GatewayApi {
     const val PROTOCOL_VERSION = 1
     private const val CONNECT_TIMEOUT_MS = 6_000
     private const val READ_TIMEOUT_MS = 15_000
-    private const val SSE_READ_TIMEOUT_MS = 45_000
 
     data class Health(
         val ok: Boolean,
@@ -96,6 +95,29 @@ object GatewayApi {
         )
     }
 
+    /**
+     * `GET /sessions` 列表快照（含每个会话的 `lastPreview` / `lastRole`）。
+     *
+     * 通知服务收到 `turn ended` 时，SSE 的 `sessions`/`session` 快照通常还在节流窗口里
+     * （宿主 500ms 后才推），因此用它补拉一次最新预览，保证通知正文是本轮回复内容。
+     */
+    fun sessions(
+        config: PairingConfig,
+        connectTimeoutMs: Int = 1_500,
+        readTimeoutMs: Int = 2_500,
+    ): JSONObject {
+        val conn = open(
+            "GET",
+            "${config.baseUrl}/api/v1/sessions",
+            config,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
+        )
+        val (code, body) = readResponse(conn)
+        ensureOk(code, body)
+        return parseJson(body)
+    }
+
     /** 在桌面面板设备列表登记本机；失败不致命（老网关可能没有该路由）。 */
     fun registerDevice(
         config: PairingConfig,
@@ -132,7 +154,8 @@ object GatewayApi {
         val conn = open("GET", "${config.baseUrl}/api/v1/events?token=$tokenParam&archived=0", config)
         conn.setRequestProperty("Accept", "text/event-stream")
         conn.setRequestProperty("Cache-Control", "no-cache")
-        conn.readTimeout = SSE_READ_TIMEOUT_MS
+        // 45s：比 40s 空闲看门狗略大，作为看门狗被系统调度延迟时的 socket 兜底
+        conn.readTimeout = SsePolicy.READ_TIMEOUT_MS.toInt()
         try {
             val code = conn.responseCode // 首次访问响应码才真正建连
             if (code != HttpURLConnection.HTTP_OK) {

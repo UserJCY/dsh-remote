@@ -65,8 +65,11 @@ object LanDiscovery {
             }
             Log.i(TAG, "discover sent=$sent packets")
 
-            val deadline = SystemClock.elapsedRealtime() + timeoutMs
-            var secondSendAt = SystemClock.elapsedRealtime() + 250
+            val startAt = SystemClock.elapsedRealtime()
+            val deadline = startAt + timeoutMs
+            // 广播可能被路由器/省电策略丢包：首包后 250ms、700ms 各补发一轮（最多 3 轮）
+            val resendDelays = longArrayOf(250L, 700L)
+            var resendIndex = 0
             var firstReplyAt = 0L
             val byHost = LinkedHashMap<String, DiscoveredGateway>()
             val buffer = ByteArray(MAX_PACKET_BYTES)
@@ -80,7 +83,7 @@ object LanDiscovery {
                     deadline
                 }
                 if (now >= effectiveDeadline) break
-                if (now >= secondSendAt) {
+                if (resendIndex < resendDelays.size && now - startAt >= resendDelays[resendIndex]) {
                     for (target in targets) {
                         runCatching {
                             socket.send(
@@ -88,7 +91,7 @@ object LanDiscovery {
                             )
                         }
                     }
-                    secondSendAt = Long.MAX_VALUE
+                    resendIndex += 1
                 }
                 socket.soTimeout = (effectiveDeadline - now).coerceAtMost(300L).toInt().coerceAtLeast(1)
                 val packet = DatagramPacket(buffer, buffer.size)

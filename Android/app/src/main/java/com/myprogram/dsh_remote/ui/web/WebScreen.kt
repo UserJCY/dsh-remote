@@ -68,6 +68,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /** WebView 页面自身故障（网关已可达，但页面渲染/加载异常）。 */
@@ -91,11 +92,18 @@ private const val TAG = "DshRemoteWeb"
 private const val PAGE_READY_TIMEOUT_MS = 15_000L
 private const val PAGE_READY_POLL_MS = 400L
 
+/** 单次 evaluateJavascript 渲染探测的超时：WebView 已销毁/渲染进程崩溃时回调可能永远不来。 */
+private const val PAGE_PROBE_TIMEOUT_MS = 1_500L
+
 /** 页面已显示后的健康检查间隔。 */
 private const val HEALTH_POLL_INTERVAL_MS = 20_000L
+private const val HEALTH_CONNECT_TIMEOUT_MS = 2_000
+private const val HEALTH_READ_TIMEOUT_MS = 2_500
 
-/** 连接失败后的自动重试间隔。 */
-private const val GATE_RETRY_DELAY_MS = 4_000L
+/** WebView 渲染进程崩溃后的自动重建：延迟、连续重试上限、稳定后重置额度。 */
+private const val RENDERER_RETRY_DELAY_MS = 500L
+private const val MAX_RENDERER_AUTO_RETRIES = 2
+private const val RENDERER_STABLE_RESET_MS = 10_000L
 
 /** 判断页面是否已经渲染出 App 内容（不是启动占位、也不是空白）。 */
 private const val PAGE_RENDERED_PROBE = (
@@ -149,71 +157,207 @@ fun WebScreen(
     var webView by remember { mutableStateOf<WebView?>(null) }
     var webEpoch by remember { mutableIntStateOf(0) }
     var attemptNo by remember { mutableIntStateOf(0) }
+
+    /** 连续失败次数：驱动自动重试退避（GateRetryPolicy）与失败页倒计时。 */
+    var retryFailures by remember { mutableIntStateOf(0) }
+
+    /** 回到前台/要求立即验证时自增：让健康检查的 LaunchedEffect 重启并立刻探一次。 */
+    var revalidateTick by remember { mutableIntStateOf(0) }
+
+    /** 已处理过的网络变化 epoch（后台期间的变化由「回到前台」统一重新验证）。 */
+    var lastHandledEpoch by remember { mutableIntStateOf(activity.networkEpoch) }
+    var lastResumed by remember { mutableStateOf<Boolean?>(null) }
+    var rendererCrashAutoRetries by remember { mutableIntStateOf(0) }
     var pageLoading by remember { mutableStateOf(true) }
     var pageReady by remember { mutableStateOf(false) }
     var pageFailure by remember { mutableStateOf<PageFailure?>(null) }
     var rendererCrashed by remember { mutableStateOf(false) }
     var contextMenu by remember { mutableStateOf<WebContextMenu?>(null) }
 
+    /** 网络变化/回到前台/立即重试：放弃当前连接门状态并立刻重新解析（取消进行中的旧尝试）。 */
+    fun revalidateGateNow() {
+        when (gate) {
+            is Gate.Ready -> {
+                gate = Gate.Checking(null, reconnect = true)
+                retryFailures = 0
+                attemptNo += 1
+            }
+
+            is Gate.Failed -> {
+                retryFailures = 0
+                attemptNo += 1
+            }
+
+            is Gate.Checking -> attemptNo += 1
+        }
+    }
+
+    /** 释放一个 WebView（销毁前解绑桥）。 */
+    fun releaseWebView(view: WebView) {
+        Log.i(TAG, "release webview")
+        runCatching { bridge.detach(view) }
+        runCatching {
+            view.stopLoading()
+            view.destroy()
+        }
+        if (webView === view) webView = null
+    }
+
+    /** 重载页面（页面故障时的重试）。 */
+    fun retryPage() {
+        Log.i(TAG, "retry page failure=$pageFailure")
+        when (pageFailure) {
+            PageFailure.RendererCrashed -> {
+                rendererCrashAutoRetries = 0
+                rendererCrashed = false
+                webEpoch += 1
+            }
+
+            else -> {
+                val target = webConfig
+                val view = webView
+                if (target != null && view != null && rendererCrashed.not()) {
+                    pageLoading = true
+                    pageReady = false
+                    view.loadUrl(buildLoadUrl(target))
+                } else {
+                    rendererCrashed = false
+                    webEpoch += 1
+                }
+            }
+        }
+        pageFailure = null
+    }
+
     // ---- 连接门：解析可用地址（必要时局域网重新发现） ----
     LaunchedEffect(config.baseUrl, config.token, attemptNo) {
         val stillReady = gate as? Gate.Ready
-        if (stillReady != null && stillReady.config.baseUrl == config.baseUrl) return@LaunchedEffect
+        if (stillReady != null &&
+            stillReady.config.baseUrl == config.baseUrl &&
+            stillReady.config.token == config.token
+        ) {
+            return@LaunchedEffect
+        }
         gate = Gate.Checking(null)
         val result = activity.resolveGateway(config) { stage ->
             gate = Gate.Checking(stage)
         }
         gate = when (result) {
-            is GatewayResolver.Result.Ready -> Gate.Ready(result.config)
-            is GatewayResolver.Result.Failed -> Gate.Failed(result)
+            is GatewayResolver.Result.Ready -> {
+                retryFailures = 0
+                Gate.Ready(result.config)
+            }
+
+            is GatewayResolver.Result.Failed -> {
+                retryFailures += 1
+                Gate.Failed(result)
+            }
         }
     }
 
-    // ---- 连上后绑定 WebView 使用的地址（换地址会重建 WebView） ----
+    // ---- 连上后绑定 WebView 使用的地址（换地址或换令牌都会重建 WebView） ----
     LaunchedEffect(gate) {
         val ready = gate as? Gate.Ready ?: return@LaunchedEffect
         val current = webConfig
-        if (current == null || current.baseUrl != ready.config.baseUrl) {
+        if (current == null ||
+            current.baseUrl != ready.config.baseUrl ||
+            current.token != ready.config.token
+        ) {
             webConfig = ready.config
         }
     }
 
-    // ---- 失败时自动重试（只在前台） ----
-    LaunchedEffect(gate, activity.appResumed) {
+    // ---- 失败时自动重试：指数退避（4s→8s→16s→30s 上限），只在前台 ----
+    val retryDelayMs = GateRetryPolicy.delayMs(retryFailures)
+    LaunchedEffect(gate, activity.appResumed, retryFailures) {
         val failed = gate as? Gate.Failed ?: return@LaunchedEffect
         if (!activity.appResumed) return@LaunchedEffect
-        Log.i(TAG, "gate failed kind=${failed.failure.kind}, retry in ${GATE_RETRY_DELAY_MS}ms")
-        delay(GATE_RETRY_DELAY_MS)
+        Log.i(
+            TAG,
+            "gate failed kind=${failed.failure.kind}, retry in ${retryDelayMs}ms (failures=$retryFailures)",
+        )
+        delay(retryDelayMs)
         attemptNo += 1
     }
 
-    // ---- 已连接时的健康检查：电脑换地址/断网后自动重新发现并重载 ----
-    LaunchedEffect(gate, activity.appResumed) {
+    // ---- 已连接时的健康检查：刚连上/回到前台立即验证，之后每 20s 一次 ----
+    LaunchedEffect(gate, activity.appResumed, revalidateTick) {
         val ready = gate as? Gate.Ready ?: return@LaunchedEffect
         if (!activity.appResumed) return@LaunchedEffect
+        var immediate = true
         while (true) {
-            delay(HEALTH_POLL_INTERVAL_MS)
+            if (!immediate) delay(HEALTH_POLL_INTERVAL_MS)
+            immediate = false
             val reachable = withContext(Dispatchers.IO) {
                 runCatching {
-                    GatewayApi.health(ready.config.baseUrl, 2_000, 2_500).ok
+                    GatewayApi.health(
+                        ready.config.baseUrl,
+                        HEALTH_CONNECT_TIMEOUT_MS,
+                        HEALTH_READ_TIMEOUT_MS,
+                    ).ok
                 }.getOrDefault(false)
             }
             if (!reachable) {
                 Log.w(TAG, "gateway unreachable, re-resolving ${ready.config.baseUrl}")
                 gate = Gate.Checking(null, reconnect = true)
+                retryFailures = 0
                 attemptNo += 1
                 return@LaunchedEffect
             }
         }
     }
 
-    // ---- 网络切换（Wi-Fi 换网/重连）：地址可能跟着变，立刻重新确认，不等健康检查 ----
-    LaunchedEffect(activity.networkEpoch) {
-        if (activity.networkEpoch == 0) return@LaunchedEffect
-        val ready = gate as? Gate.Ready ?: return@LaunchedEffect
-        Log.i(TAG, "network changed (epoch=${activity.networkEpoch}), re-resolving ${ready.config.baseUrl}")
-        gate = Gate.Checking(null, reconnect = true)
-        attemptNo += 1
+    // ---- 网络切换（Wi-Fi 换网/重连/DHCP 换 IP）：立刻重新确认，不等健康检查 ----
+    LaunchedEffect(activity.networkEpoch, activity.appResumed) {
+        if (activity.networkEpoch == lastHandledEpoch) return@LaunchedEffect
+        lastHandledEpoch = activity.networkEpoch
+        if (!activity.appResumed) return@LaunchedEffect
+        Log.i(TAG, "network changed (epoch=${activity.networkEpoch}), revalidating gateway")
+        revalidateGateNow()
+    }
+
+    // ---- 后台回前台：立即重新确认（健康检查 / 失败重试 / 页面重载），不等 20s 轮询 ----
+    LaunchedEffect(activity.appResumed) {
+        val resumed = activity.appResumed
+        val wasResumed = lastResumed
+        lastResumed = resumed
+        if (!resumed || wasResumed != false) return@LaunchedEffect
+        lastHandledEpoch = activity.networkEpoch
+        Log.i(TAG, "resumed: revalidating gate=${gate.javaClass.simpleName}")
+        when (gate) {
+            is Gate.Ready -> {
+                val failure = pageFailure
+                if (failure != null && failure !is PageFailure.Unauthorized) retryPage()
+                revalidateTick += 1
+            }
+
+            is Gate.Failed -> {
+                retryFailures = 0
+                attemptNo += 1
+            }
+
+            is Gate.Checking -> attemptNo += 1
+        }
+    }
+
+    // ---- 渲染进程崩溃：回到前台后自动重建 WebView（最多连续 2 次，稳定后再重置额度） ----
+    LaunchedEffect(pageReady) {
+        if (pageReady) {
+            delay(RENDERER_STABLE_RESET_MS)
+            rendererCrashAutoRetries = 0
+        }
+    }
+    LaunchedEffect(rendererCrashed, activity.appResumed) {
+        if (!rendererCrashed || !activity.appResumed) return@LaunchedEffect
+        if (rendererCrashAutoRetries >= MAX_RENDERER_AUTO_RETRIES) return@LaunchedEffect
+        Log.w(TAG, "renderer crashed, auto-recreating WebView (attempt=${rendererCrashAutoRetries + 1})")
+        delay(RENDERER_RETRY_DELAY_MS)
+        if (rendererCrashed && activity.appResumed) {
+            rendererCrashAutoRetries += 1
+            rendererCrashed = false
+            pageFailure = null
+            webEpoch += 1
+        }
     }
 
     // ---- 通知权限 / 后台通知 ----
@@ -250,42 +394,6 @@ fun WebScreen(
         }
     }
 
-    /** 释放一个 WebView（销毁前解绑桥）。 */
-    fun releaseWebView(view: WebView) {
-        Log.i(TAG, "release webview")
-        runCatching { bridge.detach(view) }
-        runCatching {
-            view.stopLoading()
-            view.destroy()
-        }
-        if (webView === view) webView = null
-    }
-
-    /** 重载页面（页面故障时的重试）。 */
-    fun retryPage() {
-        Log.i(TAG, "retry page failure=$pageFailure")
-        when (pageFailure) {
-            PageFailure.RendererCrashed -> {
-                rendererCrashed = false
-                webEpoch += 1
-            }
-
-            else -> {
-                val target = webConfig
-                val view = webView
-                if (target != null && view != null && rendererCrashed.not()) {
-                    pageLoading = true
-                    pageReady = false
-                    view.loadUrl(buildLoadUrl(target))
-                } else {
-                    rendererCrashed = false
-                    webEpoch += 1
-                }
-            }
-        }
-        pageFailure = null
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -293,7 +401,8 @@ fun WebScreen(
     ) {
         val shell = webConfig
         if (shell != null && !rendererCrashed) {
-            key(webEpoch, shell.baseUrl) {
+            // 地址或令牌变化都必须重建 WebView（同地址重新配对/令牌轮换时重新种 cookie、重新连接）
+            key(webEpoch, shell.baseUrl, shell.token) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -308,6 +417,7 @@ fun WebScreen(
                                 onPageFinished = { view ->
                                     pageLoading = false
                                     if (view != null) {
+                                        val hadFailureAtFinish = pageFailure != null
                                         scope.launch {
                                             val rendered = awaitPageRendered(view)
                                             // 页面可能已被重建/销毁：旧 WebView 的探测结果丢弃。
@@ -315,7 +425,8 @@ fun WebScreen(
                                             if (rendered) {
                                                 pageReady = true
                                                 pageFailure = null
-                                            } else {
+                                            } else if (!hadFailureAtFinish && pageFailure == null) {
+                                                // 只有「没有更早的具体错误」时才报黑屏，避免把网络错误/401 覆盖成 NotRendered
                                                 Log.w(TAG, "page rendered probe timed out")
                                                 pageFailure = PageFailure.NotRendered
                                             }
@@ -401,7 +512,11 @@ fun WebScreen(
         when {
             shell == null && gate is Gate.Failed -> GatewayFailureScreen(
                 failure = (gate as Gate.Failed).failure,
-                onRetry = { attemptNo += 1 },
+                autoRetrySeconds = GateRetryPolicy.seconds(retryFailures),
+                onRetry = {
+                    retryFailures = 0
+                    attemptNo += 1
+                },
                 onRepair = onRepair,
             )
 
@@ -419,7 +534,10 @@ fun WebScreen(
                     gate is Gate.Failed -> GatewayReconnectBanner(
                         statusText = stringResource(R.string.web_error_title),
                         failed = true,
-                        onRetry = { attemptNo += 1 },
+                        onRetry = {
+                            retryFailures = 0
+                            attemptNo += 1
+                        },
                     )
 
                     gate is Gate.Checking -> {
@@ -531,15 +649,22 @@ private suspend fun awaitPageRendered(view: WebView): Boolean {
     return isPageRendered(view)
 }
 
-private suspend fun isPageRendered(view: WebView): Boolean = suspendCancellableCoroutine { continuation ->
-    try {
-        view.evaluateJavascript(PAGE_RENDERED_PROBE) { result ->
-            if (continuation.isActive) continuation.resume(result == "true")
+/**
+ * 探测页面是否已经渲染出内容；超时视为没渲染出来（黑屏兜底）。
+ * 每次 evaluateJavascript 都带超时：WebView 已销毁或渲染进程崩溃时回调可能永远不来。
+ */
+private suspend fun isPageRendered(view: WebView): Boolean =
+    withTimeoutOrNull(PAGE_PROBE_TIMEOUT_MS) {
+        suspendCancellableCoroutine { continuation ->
+            try {
+                view.evaluateJavascript(PAGE_RENDERED_PROBE) { result ->
+                    if (continuation.isActive) continuation.resume(result == "true")
+                }
+            } catch (_: Exception) {
+                if (continuation.isActive) continuation.resume(false)
+            }
         }
-    } catch (_: Exception) {
-        if (continuation.isActive) continuation.resume(false)
-    }
-}
+    } ?: false
 
 // ---- 导航安全网 ----
 

@@ -77,6 +77,8 @@ const MAX_MESSAGE_CHARS = 100000
 
 /** 测试可切换的能力开关（POST /api/v1/mock/features）。 */
 const MOCK_FEATURES = { context: true, composer: true }
+/** 模型目录形态：providers（0.2.x）或 groups（0.3 原始 groups，探针通过 /mock/models-mode 切换）。 */
+let modelCatalogMode = 'providers'
 const PROTOCOL_VERSION = 1
 const PLUGIN_VERSION = '1.0.0-mock'
 const HOST_NAME = 'MOCK-PC'
@@ -470,6 +472,11 @@ function serveStatic(req, res, filePath) {
 // ---------------------------------------------------------------------------
 
 let eventSeq = 0
+let sseConnectionTotal = 0
+let watchRequests = 0
+let sessionsRequests = 0
+let messagePageRequests = 0
+let sessionDetailRequests = 0
 /** @typedef {{ res: import('node:http').ServerResponse, id: number, watched: Set<string>, closed: boolean, deviceId?: string, address?: string }} SseClient */
 /** @type {Set<SseClient>} */
 const sseClients = new Set()
@@ -655,7 +662,7 @@ let questionSeq = 0
 let rev = 1
 let sessionsBroadcastTimer = /** @type {ReturnType<typeof setTimeout> | undefined} */ (undefined)
 
-/** @type {Array<{ id: string, title: string, path: string }>} */
+/** @type {Array<{ id: string | null, title: string, path: string | null }>} */
 const workspaces = [
   { id: 'ws_1', title: 'dsh-remote', path: 'D:\\Programs\\dsh-remote' },
   { id: 'ws_2', title: 'dsh-agent-manager', path: 'D:\\Programs\\dsh-agent-manager' },
@@ -666,6 +673,12 @@ const workspaces = [
   { id: 'dir:D:\\Programs\\math', title: '数学一轮复习', path: 'D:\\Programs\\math' },
   // dir: 兜底工作区里有普通会话时正常显示。
   { id: 'dir:D:\\Programs\\mixed', title: '混合目录', path: 'D:\\Programs\\mixed' },
+  // 重复组防御：同名同路径的注册工作区 + dir: 兜底组（旧 Host 同时给两份）。
+  { id: 'ws_dup_a', title: '重名项目', path: 'D:\\Programs\\dup' },
+  { id: 'dir:D:\\Programs\\dup', title: '重名项目', path: 'D:\\Programs\\dup' },
+  // 新 Host 语义：id:null 的未分组组；再放一个 id:'' 的同名项验证只渲染一次。
+  { id: null, title: '未分组', path: null },
+  { id: '', title: '未分组', path: null },
 ]
 
 /** @type {Map<string, Session>} */
@@ -1356,6 +1369,95 @@ void subMath1
 void subMath2
 void mixNormal
 void mixSub
+
+// 新版 Host 分组语义 / 重复组回归 fixtures（--workspace-groups-test）：
+// - 未分组：id:null 与 id:'' 的 workspace 各一份（应只渲染一个「未分组」）；
+// - 未列在任何 workspace.sessionIds 的 null / 缺省 workspaceId 会话 → 并入同一个未分组组；
+// - 同 cwd stray（workspaceId 为 dir:，未被任何组列出）→ registry 非空时也并入未分组，不造 dir 幽灵组；
+// - 同名同路径重复组「重名项目」（ws_dup_a + dir:D:\Programs\dup）→ 只渲染一个组、会话不丢、子代理可展开。
+const ungroupedNormal = createSession({
+  id: 's_ung_1',
+  title: '未分组会话一',
+  workspaceId: null,
+  cwd: 'D:\\Programs\\stray-a',
+  status: 'idle',
+  updatedAt: NOW - 14 * MINUTE,
+  lastPreview: '没有登记工作区的普通会话。',
+})
+const ungroupedSub = createSession({
+  id: 's_ung_2',
+  title: '未分组的子任务',
+  workspaceId: null,
+  cwd: 'D:\\Programs\\stray-a',
+  status: 'idle',
+  updatedAt: NOW - 18 * MINUTE,
+  lastPreview: '子代理：未分组里的子任务。',
+  subagent: true,
+  parentSessionId: 's_ung_1',
+  origin: 'subagent',
+  readOnly: true,
+})
+const ungroupedLoose = createSession({
+  id: 's_ung_loose',
+  title: '未列入清单的会话',
+  // 旧数据可能完全没有 workspaceId 字段 → 视同未分组。
+  workspaceId: undefined,
+  cwd: 'D:\\Programs\\stray-b',
+  status: 'idle',
+  updatedAt: NOW - 24 * MINUTE,
+  lastPreview: '不在任何 workspace.sessionIds 里的会话。',
+})
+const ungroupedStray = createSession({
+  id: 's_ung_stray',
+  title: '同 cwd 的游离会话',
+  workspaceId: 'dir:D:\\Programs\\stray-c',
+  cwd: 'D:\\Programs\\stray-c',
+  status: 'idle',
+  updatedAt: NOW - 28 * MINUTE,
+  lastPreview: '旧 dir: 兜底会话，应并入未分组而不是新建组。',
+})
+const dupA = createSession({
+  id: 's_dup_a',
+  title: '重名项目会话 A',
+  workspaceId: 'ws_dup_a',
+  cwd: 'D:\\Programs\\dup',
+  status: 'idle',
+  updatedAt: NOW - 34 * MINUTE,
+  lastPreview: '注册工作区里的会话。',
+})
+const dupB = createSession({
+  id: 's_dup_b',
+  title: '重名项目会话 B',
+  workspaceId: 'dir:D:\\Programs\\dup',
+  cwd: 'D:\\Programs\\dup',
+  status: 'idle',
+  updatedAt: NOW - 38 * MINUTE,
+  lastPreview: '同路径 dir: 兜底组里的会话。',
+})
+const dupSub = createSession({
+  id: 's_dup_sub',
+  title: '重名项目子任务',
+  workspaceId: 'dir:D:\\Programs\\dup',
+  cwd: 'D:\\Programs\\dup',
+  status: 'idle',
+  updatedAt: NOW - 4 * MINUTE,
+  lastPreview: '子代理：重名项目里的任务。',
+  subagent: true,
+  parentSessionId: 's_dup_a',
+  origin: 'subagent',
+  readOnly: true,
+})
+void ungroupedNormal
+void ungroupedSub
+void ungroupedLoose
+void ungroupedStray
+void dupA
+void dupB
+void dupSub
+addHistoryItem(ungroupedNormal, 'assistant', NOW - 14 * MINUTE, [{ type: 'text', text: '未分组会话的历史消息。' }])
+addHistoryItem(ungroupedLoose, 'assistant', NOW - 24 * MINUTE, [{ type: 'text', text: '不在清单里的会话也能显示。' }])
+addHistoryItem(dupA, 'assistant', NOW - 34 * MINUTE, [{ type: 'text', text: '重名项目 A 的消息。' }])
+addHistoryItem(dupB, 'assistant', NOW - 38 * MINUTE, [{ type: 'text', text: '重名项目 B 的消息。' }])
 addHistoryItem(sub1, 'user', NOW - 20 * MINUTE, [{ type: 'text', text: '（父会话委派）整理一下移动端预览页的设计要点。' }])
 addHistoryItem(sub1, 'assistant', NOW - 19 * MINUTE, [{ type: 'text', text: '收到。我会从配色、间距、图标三部分整理。' }])
 addHistoryItem(sub1, 'assistant', NOW - 8 * MINUTE, [
@@ -2065,6 +2167,26 @@ const MODEL_CATALOG = {
   default: { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
 }
 
+/**
+ * DSH 0.3 风格的 groups 目录（模型带 reasoning:{efforts,defaultEffort}，没有 providers 字段）。
+ * 手机端应能兼容渲染/当前标记/思考等级/模型名映射。
+ */
+const MODEL_CATALOG_GROUPS = {
+  groups: MODEL_CATALOG.providers.map((provider) => ({
+    id: provider.id,
+    name: provider.name,
+    models: provider.models.map((model) => ({
+      id: model.id,
+      name: model.name,
+      reasoning: {
+        efforts: model.reasoningEfforts,
+        defaultEffort: model.id === 'claude-sonnet-4.5' ? 'high' : 'max',
+      },
+    })),
+  })),
+  default: MODEL_CATALOG.default,
+}
+
 // ---------------------------------------------------------------------------
 // 指令 / 技能目录（PROTOCOL §2.10）
 // ---------------------------------------------------------------------------
@@ -2221,11 +2343,70 @@ async function handleApi(req, res, url) {
     return
   }
 
+  if (route === '/mock/state' && req.method === 'GET') {
+    sendJson(res, 200, {
+      ok: true,
+      sse: {
+        active: [...sseClients].filter((client) => !client.closed).length,
+        total: sseConnectionTotal,
+        watched: [...sseClients].filter((client) => !client.closed).map((client) => ({ id: client.id, watched: [...client.watched] })),
+        heartbeatEnabled,
+        pingIntervalMs,
+      },
+      watchRequests,
+      sessionsRequests,
+      messagePageRequests,
+      sessionDetailRequests,
+    })
+    return
+  }
+
+  if (route === '/mock/sse-kill' && req.method === 'POST') {
+    // 测试断线重连：粗暴掐断当前所有 SSE 连接（客户端应 onerror → 离线 → 退避重连）。
+    const clients = [...sseClients]
+    for (const client of clients) {
+      client.closed = true
+      sseClients.delete(client)
+      try {
+        client.res.destroy()
+      } catch {
+        // 已经断开。
+      }
+    }
+    sendJson(res, 200, { ok: true, killed: clients.length })
+    return
+  }
+
+  if (route === '/mock/sse-heartbeat' && req.method === 'POST') {
+    // 测试看门狗半开：停发 ping；也可调小 ping 间隔 / 立即补发一次 ping。
+    const body = await readJson(req, 8 * 1024)
+    if (typeof body.enabled === 'boolean') heartbeatEnabled = body.enabled
+    if (Number.isFinite(Number(body.intervalMs)) && Number(body.intervalMs) >= 50 && Number(body.intervalMs) <= 60000) {
+      pingIntervalMs = Math.round(Number(body.intervalMs))
+    }
+    restartPingTimer()
+    if (heartbeatEnabled) broadcast('ping', { at: Date.now() })
+    sendJson(res, 200, {
+      ok: true,
+      heartbeatEnabled,
+      pingIntervalMs,
+      active: [...sseClients].filter((client) => !client.closed).length,
+    })
+    return
+  }
+
   if (route === '/mock/features' && req.method === 'POST') {
     const body = await readJson(req, 8 * 1024)
     if (typeof body.context === 'boolean') MOCK_FEATURES.context = body.context
     if (typeof body.composer === 'boolean') MOCK_FEATURES.composer = body.composer
     sendJson(res, 200, { ok: true, features: { ...MOCK_FEATURES } })
+    return
+  }
+
+  if (route === '/mock/models-mode' && req.method === 'POST') {
+    const body = await readJson(req, 8 * 1024)
+    modelCatalogMode = body.mode === 'groups' ? 'groups' : 'providers'
+    sendJson(res, 200, { ok: true, mode: modelCatalogMode })
     return
   }
 
@@ -2259,6 +2440,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === '/sessions' && req.method === 'GET') {
+    sessionsRequests += 1
     const includeArchived = url.searchParams.get('archived') === '1' || url.searchParams.get('archived') === 'true'
     sendJson(res, 200, sessionsSnapshot(includeArchived))
     return
@@ -2292,7 +2474,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === '/models' && req.method === 'GET') {
-    sendJson(res, 200, MODEL_CATALOG)
+    sendJson(res, 200, modelCatalogMode === 'groups' ? MODEL_CATALOG_GROUPS : MODEL_CATALOG)
     return
   }
 
@@ -2434,6 +2616,7 @@ async function handleApi(req, res, url) {
 
   const sessionDetailMatch = route.match(/^\/sessions\/([^/]+)$/)
   if (sessionDetailMatch !== null && req.method === 'GET') {
+    sessionDetailRequests += 1
     const session = sessionById(sessionDetailMatch[1])
     if (session === undefined) {
       sendError(res, 404, 'not_found', 'session not found')
@@ -2445,6 +2628,7 @@ async function handleApi(req, res, url) {
 
   const sessionMessagesMatch = route.match(/^\/sessions\/([^/]+)\/messages$/)
   if (sessionMessagesMatch !== null && req.method === 'GET') {
+    messagePageRequests += 1
     const session = sessionById(sessionMessagesMatch[1])
     if (session === undefined) {
       sendError(res, 404, 'not_found', 'session not found')
@@ -2467,6 +2651,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === '/watch' && req.method === 'POST') {
+    watchRequests += 1
     const body = await readJson(req, 64 * 1024)
     const requested = Array.isArray(body.sessionIds) ? body.sessionIds.filter((id) => typeof id === 'string') : []
     const watching = requested.filter((id) => sessions.has(id))
@@ -2827,6 +3012,7 @@ function attachSse(req, res) {
     address: (req.socket.remoteAddress ?? '').replace(/^::ffff:/, ''),
   }
   sseClients.add(client)
+  sseConnectionTotal += 1
   log(`SSE connected (${sseClients.size} active)`)
   req.on('close', () => {
     client.closed = true
@@ -2917,10 +3103,20 @@ server.on('clientError', (_error, socket) => {
   }
 })
 
-const pingTimer = setInterval(() => {
-  broadcast('ping', { at: Date.now() })
-}, 15000)
-pingTimer.unref?.()
+let heartbeatEnabled = true
+let pingIntervalMs = 15000
+let pingTimer = null
+
+/** 重新调度心跳定时器（测试可改间隔/停发）。 @returns {void} */
+function restartPingTimer() {
+  if (pingTimer !== null) clearInterval(pingTimer)
+  pingTimer = setInterval(() => {
+    if (heartbeatEnabled) broadcast('ping', { at: Date.now() })
+  }, pingIntervalMs)
+  pingTimer.unref?.()
+}
+
+restartPingTimer()
 
 server.listen(PORT, HOST, () => {
   const urls = lanUrls()

@@ -118,7 +118,8 @@ dshremote://pair?v=1&u=http%3A%2F%2F192.168.1.5%3A8765&urls=http%3A%2F%2F192.168
 }
 ```
 - `status`：`idle` | `running` | `waiting_approval` | `waiting_question` | `error`
-- 排序：`workspaces[].sessionIds` 的顺序即桌面侧边栏顺序（置顶在前，其余按更新时间）；不在任何 workspace 的会话放在末尾的虚拟分组（`workspaceId: null`）。
+- 排序：`workspaces[].sessionIds` 的顺序即桌面侧边栏顺序（置顶在前，其余按更新时间）。**分组与 DSH 0.3 桌面 `groupByWorkspace` 对齐**：先是注册工作区（`id` 为 workspaceId，成员 = `workspace.sessionIds` 中可见的会话）；所有未被任何注册工作区计入的可见会话，合并为末尾**唯一一个**未分组组 `{id:null,title:'未分组',path:null}`（`workspaceId` 为 null）。注册工作区存在时不再按 cwd 生成 `dir:<cwd>` 组（否则会与同名注册工作区重复，如两个「新建文件夹」）；仅当注册表为空（冷启动/旧 Host）时才退回按 cwd 的 `dir:<cwd>` 兜底组（`kind:'directory'`）。
+- **side 会话**（Host `origin:'side'`）与桌面一致，不出现在会话列表里（子代理 `origin:'subagent'` 仍按上一条列出并只读折叠）；`blank:true` 的空白会话默认不显示（手机端「显示空白会话」可临时显示），`archived:true` 默认不显示（`archived=1` 才含）。
 - **子代理会话**：以 Host 的 `origin==='subagent'` 为**唯一**判定。只有这类会话是 `subagent:true / readOnly:true`，出现在列表但恒 `pinned:false`、`archived:false`（归档语义跳过），`parentSessionId` 为直接父会话，客户端显示「子代理」标识并折叠、隐藏发送/停止/改名/置顶/归档/换模型等写入口。
 - **seeded/child 会话**（只有 `parentSession` 元数据、`origin` 不是 `subagent`）：按**普通会话**返回（`subagent:false / origin:"session" / readOnly:false`），照常平铺、可发送/改名/归档，`archived` 为 Host 真实值；`parentSessionId` 仅作为信息字段返回（供调试/父会话链接），不影响分类。
 - `lastPreview`：最近一条消息的纯文本摘要（去掉 Markdown 标记，≤140 字），没有则 null。

@@ -173,11 +173,7 @@ object Notifications {
             else -> context.getString(R.string.notif_reply_reason_done)
         }
         val content = preview?.trim()?.takeIf { it.isNotBlank() }
-        val shortText = when {
-            content == null -> reasonText
-            content.length <= 120 -> content
-            else -> content.take(120) + "…"
-        }
+        val shortText = TurnNoticePolicy.shortText(content, reasonText)
         val bigText = if (content == null) {
             reasonText
         } else {

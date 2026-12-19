@@ -186,8 +186,8 @@
 
 | 项 | 结果 |
 |---|---|
-| `node tools/host-selftest.mjs --offline` | **35/35** 全绿（0.2.3 build） |
-| `node tools/host-selftest.mjs`（集成非写） | **34/34** 全绿（0.2.3 build，含 §2.9–2.11 三条新路由真实执行） |
+| `node tools/host-selftest.mjs --offline` | **41/41** 全绿（0.2.5 build） |
+| `node tools/host-selftest.mjs`（集成非写） | **34/34** 全绿（0.2.5 build，含 §2.9–2.11 三条新路由真实执行） |
 | `node tools/host-selftest.mjs --write`（host-gateway 侧） | **40/40** 全绿（0.2.2 build；0.2.3 轮未跑写入路径） |
 | SSE 顺序（`tools/sse-trace.mjs`） | `turn started → append:user(rev2) → append:assistant streaming(rev3) → update(rev4) → turn ended`，revision 单调 |
 | 设备注册防污染 | 浏览器/无头预览不再登记；仅真机 deviceId 可入表；上限 20 / 30 天 TTL |
@@ -466,3 +466,48 @@ OK (1 test)
 
 - 列表接口的 `model` 对冷会话仍可能回退默认值（列表不展示模型，只作为详情加载前的占位）；详情/SSE session 帧会给出正确模型。
 - HMR 卡住与本轮修复无关（DSH 自身在模型选择保存路径上的嵌套事务 bug），同一台机器上之前也偶发；重启后恢复正常。
+
+## DSH 0.3 升级兼容与全量审计（插件 0.2.5 / App 1.5，2026-12-19）
+
+DSH 在 12-17 升级并改名 **DeepSeek Harness 0.3.0-rc.4**（旧 DSH NEXT 0.2.2-rc.1 已被替换；新安装目录 `C:\Users\Jerry\AppData\Local\Programs\DeepSeek Harness\resources\app.asar`，host 包在 `dsh/node_modules/@deepseek-ai/…`，client bundle 为 UTF-16LE）。12-19 13:48 旧 Host 退出（`0x40010004`），14:48 新应用启动；插件 0.2.4 自动随新宿主加载。用户随后反馈「又出现会断联的问题」以及手机列表里「两个新建文件夹」。本轮对 Host 网关、移动端 Web UI、Android 壳、桌面面板做了一轮全量审计并修复。
+
+### 1. 确认并修复的问题
+
+| # | 问题 | 根因 | 修复 | 验证 |
+|---|---|---|---|---|
+| 1 | 手机列表出现两个同名「新建文件夹」（同现 dsh-remote、study、Thomemoria 等 7 组重复） | DSH 0.3 的 `workspace.sessionIds` 只含 accounted 会话（当时 43/337），其余 294 条被旧 cwd 兜底逻辑分进 `dir:<cwd>` 虚拟组，与注册工作区同名同路径；桌面 0.3 `groupByWorkspace` 是「注册工作区 + 一个未分组」 | Host：有注册工作区时不再生成 dir 组，未被计入的可见会话全部进唯一 `{id:null,title:'未分组'}`；registry 为空时才保留 cwd 兜底；`origin:'side'` 按桌面隐藏。Web：新增 `views.sessionGroups()` 统一列表/子代理展开，合并重名同路径组/重复 null 组/未列出的 null 会话，会话去重，子代理展开复用同一分组 | API：337 会话、**15 组=14 注册+1 未分组(294)**，0 dir、0 重名、0 重复 id；真实无头页：无重复组、console error 0；`--workspace-groups-test`（mock 7 组/展开 22=覆盖 22/纯函数边界）通过；手机上只读核对：新建文件夹唯一、未分组展开 293 行=293 unique |
+| 2 | 模型选择器打不开/报错（`GET /models` 500 `controller.modelCatalog is not a function`） | DSH 0.3 把模型目录迁到 `models` Remote namespace：新的 `modelController.catalog()`（dsh-api-settings-controller 的 ModelController 暴露），`sessionController.modelCatalog` 被删除 | `bridge.modelCatalog()` 依次尝试 `modelController.catalog()` → `settingsController.catalog()` → 旧 `sessionController.modelCatalog()`（兼容 0.2.x）→ 503 明确错误；`sessions.models()` 兼容 0.3 groups 字段（reasoning.efforts/defaultEffort 等）；手机 UI 的 `normalizedModelProviders()` 同时兼容 `providers` 与 `groups` 形状 | 真实 `/models` → **200，5 providers / 10 models**（deepseek-official、deepseek-account、opencode-go、opencode、musegpt），default `musegpt/gpt-6-luna/xhigh`；真实网关模型选择器：10 个模型、5 个 provider 名、当前标记恰 1 个；`--model-test`（groups-only + 切换后 header/模型/effort）通过 |
+| 3 | 频繁断联（App 断线、需要手动重开/等很久） | 多因叠加：① 旧 Host 13:48 退出、14:48 新应用启动，以及网络变化（手机曾 192.168.2.36 → 192.168.0.105，电脑 192.168.0.133）；② Host 旧 `server.setTimeout(60_000)` + timeout→destroy 会作用到 SSE：事件循环卡顿 >60s 后补发 timeout 会杀掉健康 SSE，空闲 keep-alive 也刷 `client timeout type=socket-timeout` 日志；③ Android 只有 45s socket 读超时、无「无数据」看门狗/网络回调，正常断开也会重置退避（1s 级重连循环），后台不重新发现新 IP；④ Web 端看门狗在 connecting 状态不生效、onopen 重置退避、可见时不检查 stale | Host：删除 socket 超时+timeout→destroy；改为 `requestTimeout=30min / headersTimeout=60s / keepAliveTimeout=65s / socket timeout=0`，SSE attach 再 `socket.setTimeout(0)+setNoDelay+setKeepAlive`，15s 心跳保持。Web：45s 无事件（含 ping）看门狗、connecting 也自愈、退避 500ms→8s 仅 hello 重置、旧 EventSource 事件隔离、online/visible/offline 处理、401 不再自动撞墙。Android 1.5：SSE 40s 空闲看门狗（45s 读超时兜底）、1→2→4→8s 退避+0–250ms 抖动、连接稳定 ≥10s 才清零、网络回调立刻重连、后台连续失败≥3 次用 GatewayResolver/LanDiscovery 重新发现并写回新地址（20s 节流）、resync 触发重连等 | 真实 SSE 200s 观察（修复前，活跃事件下不掉线；证明 timeout 只在卡顿/空闲 keep-alive 时触发）；修复后 `host-selftest.mjs --soak-sse 160` → **PASS alive 160.1s, pings=11, otherEvents=91, maxPingGap=15014ms**；离线短超时 SSE 单测（150ms socket timeout 下存活+pings）；`--sse-reconnect-test`（掐断→离线条→重连一次→resync 重新拉取/watch 恢复；online 不重复连接）；`--sse-watchdog-test`（停 ping → 1.5s 注入看门狗重连，恢复 ping 后稳定）均通过；Android 单测 53/53（含 ReconnectPolicyTest 7 例：SSE 退避/看门狗/连接门退避/通知预览过滤） |
+| 4 | 回复完成通知内容可能是上一轮/用户自己的消息 | 宿主 `turn ended` 立即广播，但带新 `lastPreview` 的 `sessions` 快照约 500ms 后才推；`session` 详情帧不含 lastPreview；旧实现立即用缓存预览 | Android：turn 结束后等 600ms 让 SSE 快照刷新，未刷新则 GET /sessions 补拉；只采纳 `lastRole=assistant`（缺省兼容旧网关）的预览；同会话新 turn 替换旧任务（TurnNoticePolicy） | 单元测试覆盖 lastRole 过滤/截断；真机通知本轮未实测（见下） |
+| 5 | 同地址换令牌后重新扫码仍 401；`adoptGateway` 重启通知服务竞态 | WebScreen 只比较 baseUrl 不比较 token；旧 cookie 使新页面不再带 `?token=`；adoptGateway stop()+start() 的 onDestroy 可能取消新 watchLoop | WebScreen 比较 baseUrl+token、token 变化时清 WebView cookies 并由新 token 重新种；`NotificationWatchService.reconnect()` 单 intent 重连；applyPairing/startWatch 清 401 封锁；onResume 自愈被系统清掉的通知服务 | 代码审查 + 单元测试/构建；真机重启配对未实测 |
+| 6 | DSH 0.3 下面板同源 `/dsh-remote/panel.json` 401 | 0.3 webserver 路由默认 auth=required；旧面板同源取数用 `credentials:'omit'` 不带 Host cookie | client.js：同源请求改 `credentials:'same-origin'`（绝对网关回退仍 omit）；核对 settings.section/icon/general.item slot、locale、React 19、主题 token、bundle manifest 与 0.3 一致 | 新客户端 boot manifest 含 dsh-remote/client.js；settings slot 仍存在；实时快照/二维码独立解码逐字符一致；22 项静态核对 PASS |
+| 7 | README 写「在面板把审批接管设为总是」但面板无此控件 | 文档与实现不一致（审批策略是插件配置 `approvals`，面板无 approvalMode 字段） | README 改为：把 dsh-remote 配置的 `approvals` 设为 `always`（auto/always/never） | 文档修正 |
+
+另外：DSH 0.3 官方升级指南（v0.2.2-rc.1 → v0.3.0-rc.4）逐条对照了我们的接口：`sessionProjections.onChanged` 回调仍为 `(session,key,value,seq)`（第4参 seq 忽略、初始帧幂等）；projections 快照多 `meta/error` 不影响（只取 values）；`compaction/summary` 事件 data 仍含 `summary`，fold 无需改；subagent 初始任务改 `agent-message` 不会被当用户消息（已加断言）；`follow` snapshot、`api-session/*` 事件、`workspaceController.follow` 帧、`commands`/`sessionSkillCatalog`/`approval`/`userQuestions`/`agentDefaultModel` 名称与签名均兼容。所有 Host 扫描/构建数据都指向新 asar；`origin:'side'` 真实数据 0 条（仅防御性过滤）。
+
+### 2. 工具与测试
+
+| 项 | 结果 |
+|---|---|
+| Host 自检 | `--offline` **41/41**（新增：分组未分组唯一/不重不漏/无 dir、side 过滤、SSE 150ms 短超时存活、timeout 策略、subagent agent-message 不当用户）；集成非写 **34/34 全绿**；`--soak-sse 160` PASS |
+| 移动端无头回归 | 默认、`--workspace-groups-test`、`--sse-reconnect-test`、`--sse-watchdog-test`、`--model-test`（s_3）、`--context-test`、`--composer-test`、`--spinner-test`、`--download-pill-test`、`--composer-degrade-test`、`--subagent-test`、`--preview-test`、`--anchor-test`、`--touch-scroll` 全通过；专项 console error 0；CSS 裸视口单位 0 |
+| Android | `testDebugUnitTest assembleDebug` BUILD SUCCESSFUL；单测 **53/53**（新增 ReconnectPolicyTest 7 例）；APK 1.5（versionCode 6） |
+| 工具 | `tools/asar-read.mjs` / `scan-asar.mjs` / `asar-extract.mjs` 自动识别新安装路径、`dsh/` 前缀布局，并自动解码 UTF-16LE client bundle |
+| 插件热重载 | 新版 DSH plugin_manager 正常：两次 `remove_bundle/install_bundle` 成功（0.2.4→0.2.5，并刷新 client 面板）；`/health` version=0.2.5 |
+
+### 3. APK 1.5
+
+| 项 | 结果 |
+|---|---|
+| 版本 | `versionCode 6 / versionName "1.5"`（applicationId/minSdk 26/targetSdk 36 不变） |
+| 产物 | `dist/dsh-remote-1.5.0-debug.apk` 13,602,178 B，SHA256 `5F27313B96B6B0B49B4F4DDB7BF1232CBC49036E5D794C9CE520A532BAD4F1B9`（1.0–1.4 保留回滚） |
+| 安装 | ⏳ 未安装：`adb devices` 为空、手机无线调试未开（192.168.0.105:5555 拒绝、mDNS 无 adb 服务）。需要用户手动装 APK 1.5；届时手机端断线自愈/通知预览等原生改动才会生效（Web/Host 修复已在当前网关生效，无需重装即可看到分组与模型修复） |
+
+### 4. 未验证 / 已知风险
+
+- 本轮无真机操作：APK 1.5 未安装；Android 看门狗/网络回调/后台重发现/渲染崩溃自愈/通知预览等只做了编译、纯 JVM 单测与代码审查；物理断网、切 Wi-Fi、后台回前台、真实审批/问答在 0.3 下的表现待真机确认。
+- `host-selftest.mjs --write` 未跑（避免在用户正在使用的 DSH 里新建/发送会话）：0.3 下创建/发送/取消/改名/归档等写路径仅做了源码级与旧版回归核对。
+- 断联的「Host 卡顿/退出」本身属 DSH 宿主层（旧宿主 0x40010004 退出原因日志缺失）；我们能做的是让网关不在卡顿后误杀 SSE、让手机端快速自愈。
+- 新 DSH 的日志目录尚未找到（旧 `~/.dsh/logs/desktop-next.log` 停在 13:48 不再更新），因此无法直接 grep 新日志；结论来自活体探测/soak/自检。
+- 未分组组有 294 条（其中 292 条是子代理，折叠显示）；这是与 0.3 桌面一致的语义（真正计入工作区的只有 43 条可见会话）。
+- `requestTimeout=30min` 是整请求接收预算，极慢上传超过会被 408（可调大）。

@@ -109,11 +109,28 @@ let stream = null
 let streamRetryTimer = null
 /** @type {ReturnType<typeof setTimeout> | null} */
 let watchdogTimer = null
-let streamBackoff = 500
+const SSE_BACKOFF_INITIAL_MS = 500
+const SSE_BACKOFF_MAX_MS = 8000
+/**
+ * SSE 看门狗：超过该时间没有收到任何事件（含 ping）就主动断开并按退避重连。
+ * 真机切网/后台恢复时连接可能是半开的；EventSource 自身没有读超时。
+ * 仅测试通过预注入全局 __DSH_TEST_WATCHDOG_MS__ 缩短；生产固定 45s。
+ */
+const SSE_WATCHDOG_MS = (() => {
+  const override = Number(globalThis.__DSH_TEST_WATCHDOG_MS__)
+  return Number.isFinite(override) && override >= 200 && override <= 120000 ? Math.round(override) : 45000
+})()
+let streamBackoff = SSE_BACKOFF_INITIAL_MS
 let authExpired = false
 let resyncPromise = null
 let resyncQueued = false
 let pollTimer = null
+/** 最近一次收到 SSE 事件（含 hello/sessions/ping…）的时间。 */
+let lastEventAt = 0
+let streamConnectCount = 0
+let streamHelloCount = 0
+/** 最近一次重连的触发原因：manual / online / visible / offline / error / watchdog。 */
+let lastReconnectReason = ''
 /** @type {Map<string, { at: number }>} */
 const seenMemory = new Map()
 
@@ -135,15 +152,18 @@ function connectStream() {
   try {
     source = new EventSource(api.eventsUrl())
   } catch {
+    lastReconnectReason = 'error'
+    setConnection('offline')
     scheduleStreamReconnect()
     return
   }
   stream = source
-  source.onopen = () => {
-    streamBackoff = 500
-  }
+  streamConnectCount += 1
   for (const type of EVENT_TYPES) {
     source.addEventListener(type, (event) => {
+      // 旧 EventSource 的迟到事件不能污染新连接的状态/看门狗。
+      if (stream !== source) return
+      lastEventAt = Date.now()
       resetWatchdog()
       if (type === 'ping') return
       let data = null
@@ -157,6 +177,8 @@ function connectStream() {
   }
   source.onerror = () => {
     if (stream !== source) return
+    // 只有真正收到 hello（业务事件）才重置退避；仅 TCP onopen 不算成功，避免闪断时高频重连。
+    lastReconnectReason = 'error'
     setConnection('offline')
     closeStream()
     scheduleStreamReconnect()
@@ -184,7 +206,7 @@ function closeStream() {
 function scheduleStreamReconnect() {
   if (authExpired === true || streamRetryTimer !== null) return
   const delay = streamBackoff
-  streamBackoff = Math.min(streamBackoff * 2, 8000)
+  streamBackoff = Math.min(streamBackoff * 2, SSE_BACKOFF_MAX_MS)
   streamRetryTimer = setTimeout(() => {
     streamRetryTimer = null
     connectStream()
@@ -195,10 +217,33 @@ function scheduleStreamReconnect() {
 function resetWatchdog() {
   if (watchdogTimer !== null) clearTimeout(watchdogTimer)
   watchdogTimer = setTimeout(() => {
-    if (state.connection !== 'connected') return
+    watchdogTimer = null
+    if (authExpired === true || stream === null) return
+    // 半开连接（无 ping/事件）或连上后迟迟没有 hello：都主动断开并按退避重连。
+    // 不用判断 state.connection === 'connected'，否则 connecting 卡死时永远不会自愈。
+    lastReconnectReason = 'watchdog'
     setConnection('offline')
-    connectStream()
-  }, 42000)
+    closeStream()
+    scheduleStreamReconnect()
+  }, SSE_WATCHDOG_MS)
+}
+
+/**
+ * 调试/回归：SSE 重连链路状态快照（不包含令牌等敏感信息）。
+ * @returns {Record<string, any>} 状态
+ */
+function reconnectDebugState() {
+  return {
+    connection: state.connection,
+    lastEventAt,
+    watchdogMs: SSE_WATCHDOG_MS,
+    streamConnects: streamConnectCount,
+    hellos: streamHelloCount,
+    backoff: streamBackoff,
+    retryPending: streamRetryTimer !== null,
+    lastReason: lastReconnectReason,
+    restOk: state.restOk,
+  }
 }
 
 /**
@@ -227,8 +272,9 @@ function handleStreamEvent(type, data) {
       }
       // 服务端可能重启过，版本号从头算，重新接受所有快照。
       state.sessionsRev = 0
+      streamHelloCount += 1
       setConnection('connected')
-      streamBackoff = 500
+      streamBackoff = SSE_BACKOFF_INITIAL_MS
       if (state.server === null) {
         state.server = {
           name: data.server?.name ?? 'DSH 远程',
@@ -1816,6 +1862,11 @@ async function boot() {
   // 只有真 App（原生桥）才登记配对设备，浏览器预览不污染桌面面板设备列表。
   if (state.native === true) api.registerDevice().catch(() => {})
   // 首屏已经画出来：原生外壳的页面看门狗据此确认加载完成。
+  try {
+    window.__dshReconnectState = reconnectDebugState
+  } catch {
+    // 忽略。
+  }
   window.__dshRemoteReady = true
   bootPhase('ready')
 }
@@ -1850,12 +1901,30 @@ function startNotificationWatch() {
 /** @returns {void} 绑定全局事件与委托 */
 function bindGlobalEvents() {
   window.addEventListener('hashchange', () => enterRoute())
-  window.addEventListener('online', () => manualReconnect())
-  window.addEventListener('offline', () => setConnection('offline'))
+  window.addEventListener('online', () => {
+    // 配对失效（401）后不要因为网络恢复自动重连 SSE 反复撞 401；等待用户重新配对。
+    if (authExpired !== true) manualReconnect('online')
+  })
+  window.addEventListener('offline', () => {
+    if (authExpired === true) return
+    // 明确断开：不保留半开连接，立刻显示已断开；稍后按退避重试，online 时立即重置重连。
+    lastReconnectReason = 'offline'
+    setConnection('offline')
+    closeStream()
+    if (streamRetryTimer !== null) {
+      clearTimeout(streamRetryTimer)
+      streamRetryTimer = null
+    }
+    streamBackoff = SSE_BACKOFF_INITIAL_MS
+    scheduleStreamReconnect()
+  })
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return
     if (authExpired === true) return
-    if (state.connection !== 'connected') manualReconnect()
+    // 后台期间可能被挂起/切网：回到前台时连接不是 connected，或已超过看门狗时间没收到
+    // 任何事件（含 ping），都立即重建 SSE 并重新对账。
+    const stale = lastEventAt === 0 || Date.now() - lastEventAt > SSE_WATCHDOG_MS
+    if (state.connection !== 'connected' || stale) manualReconnect('visible')
     else refreshSessions({ silent: true }).catch(() => {})
   })
   document.addEventListener('click', onClick)
@@ -1918,10 +1987,15 @@ function applyAppHeight() {
   if (document.body !== null) document.body.style.height = px
 }
 
-/** @returns {void} 手动重连 */
-function manualReconnect() {
+/**
+ * 手动/事件触发重连：清掉待执行的重试定时器，关闭旧连接，重建 SSE 并立即对账。
+ * @param {string} [reason] 触发原因
+ * @returns {void}
+ */
+function manualReconnect(reason = 'manual') {
   authExpired = false
-  streamBackoff = 500
+  lastReconnectReason = reason
+  streamBackoff = SSE_BACKOFF_INITIAL_MS
   closeStream()
   if (streamRetryTimer !== null) {
     clearTimeout(streamRetryTimer)
@@ -2347,24 +2421,72 @@ async function archiveSession(session) {
 }
 
 /**
- * 某个工作区下要展示的子代理会话（与列表分组逻辑保持一致）。
- * @param {string} workspaceId 工作区 id
+ * 某个工作区组下要展示的子代理会话（与列表分组逻辑共用 views.sessionGroups）。
+ * @param {string} workspaceId 分组 id（含未分组组 key）
  * @returns {Array<Record<string, any>>} 子代理会话（按 updatedAt 倒序）
  */
 function subagentSessionsFor(workspaceId) {
-  const workspace = (state.workspaces ?? []).find((entry) => entry.id === workspaceId)
-  const listed = new Set(Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : [])
-  const showBlank = state.showBlank === true
-  return (state.sessions ?? [])
-    .filter((session) => views.isSubagentSession(session))
-    .filter((session) => session.archived !== true && (showBlank || session.blank !== true))
-    .filter((session) => listed.has(session.id) || session.workspaceId === workspaceId)
-    .sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0))
+  const group = views.sessionGroups(state).find((entry) => entry.id === workspaceId)
+  return group === undefined ? [] : group.subagent.slice()
 }
 
 /** @returns {void} 如果当前在列表页，刷新列表主体 */
 function renderListBodyIfNeeded() {
   if (state.route.name === 'list') renderListBody()
+}
+
+/**
+ * 归一化模型目录：兼容 0.2.x 的 `{ providers }` 与 0.3 的 `{ groups }`，
+ * 以及 `reasoningEfforts` / `reasoning.efforts(+defaultEffort)` 两种思考等级表示。
+ * @param {Record<string, any> | null | undefined} catalog 模型目录
+ * @returns {Array<Record<string, any>>} providers（每个 provider 带 models）
+ */
+function normalizedModelProviders(catalog) {
+  const rawProviders = Array.isArray(catalog?.providers) && catalog.providers.length > 0 ? catalog.providers : []
+  const rawGroups = Array.isArray(catalog?.groups) ? catalog.groups : []
+  const source = rawProviders.length > 0 ? rawProviders : rawGroups
+  /** @type {Array<Record<string, any>>} */
+  const providers = []
+  for (const provider of source) {
+    if (provider === null || typeof provider !== 'object') continue
+    const id = String(provider.id ?? provider.provider ?? provider.providerId ?? '').trim()
+    if (id === '') continue
+    const models = []
+    for (const model of Array.isArray(provider.models) ? provider.models : []) {
+      if (model === null || typeof model !== 'object') continue
+      const modelId = String(model.id ?? model.model ?? model.modelId ?? '').trim()
+      if (modelId === '') continue
+      const reasoning = model.reasoning !== null && typeof model.reasoning === 'object' ? model.reasoning : null
+      const rawEfforts = Array.isArray(model.reasoningEfforts)
+        ? model.reasoningEfforts
+        : Array.isArray(reasoning?.efforts) ? reasoning.efforts : []
+      const efforts = rawEfforts
+        .filter((effort) => effort !== null && typeof effort === 'object')
+        .map((effort) => ({
+          ...effort,
+          id: String(effort.id ?? effort.value ?? effort.name ?? '').trim(),
+          name: String(effort.name ?? effort.id ?? effort.value ?? ''),
+        }))
+        .filter((effort) => effort.id !== '')
+      const defaultEffort = typeof model.defaultReasoningEffort === 'string'
+        ? model.defaultReasoningEffort
+        : typeof reasoning?.defaultEffort === 'string' ? reasoning.defaultEffort : undefined
+      models.push({
+        ...model,
+        id: modelId,
+        name: typeof model.name === 'string' && model.name !== '' ? model.name : modelId,
+        ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+        ...(defaultEffort === undefined ? {} : { defaultReasoningEffort: defaultEffort }),
+      })
+    }
+    providers.push({
+      ...provider,
+      id,
+      name: typeof provider.name === 'string' && provider.name !== '' ? provider.name : String(provider.title ?? id),
+      models,
+    })
+  }
+  return providers
 }
 
 /**
@@ -2388,9 +2510,10 @@ async function openModelSheet(session) {
     buildModelNames(catalog)
   }
   const items = []
-  for (const provider of catalog.providers ?? []) {
+  for (const provider of normalizedModelProviders(catalog)) {
     for (const model of provider.models ?? []) {
-      const current = session.model?.provider === provider.id && session.model?.model === model.id
+      const current = String(session.model?.provider ?? '') === String(provider.id)
+        && String(session.model?.model ?? '') === String(model.id)
       items.push({
         label: `${model.name ?? model.id}${current ? '（当前）' : ''}`,
         description: [provider.name ?? provider.id, (model.reasoningEfforts ?? []).length > 1 ? '可选择思考等级' : ''].filter(Boolean).join(' · '),
@@ -2415,15 +2538,26 @@ async function openModelSheet(session) {
  */
 function chooseEffort(session, provider, model, catalog) {
   const efforts = Array.isArray(model.reasoningEfforts) ? model.reasoningEfforts : []
+  const defaultEffort = efforts.find((effort) => effort.default === true)?.id
+    ?? model.defaultReasoningEffort
+    ?? catalog.default?.reasoningEffort
+    ?? session.model?.reasoningEffort
   if (efforts.length <= 1) {
-    const effort = efforts[0]?.id ?? catalog.default?.reasoningEffort ?? session.model?.reasoningEffort
+    const effort = efforts[0]?.id ?? defaultEffort
     void submitModel(session, { provider: provider.id, model: model.id, reasoningEffort: effort })
     return
   }
-  openActionSheet('思考等级', efforts.map((effort) => ({
-    label: effort.name ?? effort.id,
-    onSelect: () => { void submitModel(session, { provider: provider.id, model: model.id, reasoningEffort: effort.id }) },
-  })))
+  const currentEffort = String(session.model?.provider ?? '') === String(provider.id)
+    && String(session.model?.model ?? '') === String(model.id) ? session.model?.reasoningEffort : undefined
+  openActionSheet('思考等级', efforts.map((effort) => {
+    const marks = []
+    if (effort.id === currentEffort) marks.push('当前')
+    else if (effort.id === defaultEffort) marks.push('默认')
+    return {
+      label: `${effort.name ?? effort.id}${marks.length > 0 ? `（${marks.join(' / ')}）` : ''}`,
+      onSelect: () => { void submitModel(session, { provider: provider.id, model: model.id, reasoningEffort: effort.id }) },
+    }
+  }))
 }
 
 /**
@@ -2449,7 +2583,7 @@ async function submitModel(session, model) {
 function buildModelNames(catalog) {
   /** @type {Record<string, string>} */
   const names = {}
-  for (const provider of catalog.providers ?? []) {
+  for (const provider of normalizedModelProviders(catalog)) {
     for (const model of provider.models ?? []) {
       names[`${provider.id}/${model.id}`] = model.name ?? model.id
     }

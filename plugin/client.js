@@ -2663,7 +2663,12 @@ window.__ModuleLoader__.load({
       try {
         const response = await fetch(`${base}${sameOrigin ? SAME_ORIGIN_PATH : PANEL_PATH}`, {
           cache: 'no-store',
-          credentials: 'omit',
+          // DSH 0.3 gates webserver routes with auth "required": the same-origin
+          // panel route lives on the Host web server, so it must carry the
+          // page's session cookie (the Electron shell's dsh-app forwarding
+          // injects its own Host cookie regardless). The gateway is loopback
+          // and needs none, so credentials stay omitted on that CORS path.
+          credentials: sameOrigin ? 'same-origin' : 'omit',
           mode: sameOrigin ? 'same-origin' : 'cors',
           signal: controller === null ? undefined : controller.signal,
           ...init,

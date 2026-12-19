@@ -9,7 +9,8 @@
  *                            [--eval="document.querySelectorAll('.session').length"]
  *                            [--click="<css selector>"] [--full-page] [--touch-scroll] [--anchor-test] [--preview-test] [--subagent-test]
  *                            [--context-test] [--composer-test] [--composer-degrade-test]
- *                            [--download-pill-test] [--spinner-test] [--dark]
+ *                            [--download-pill-test] [--spinner-test] [--workspace-groups-test]
+ *                            [--sse-reconnect-test] [--sse-watchdog-test] [--model-test] [--dark]
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -24,7 +25,7 @@ const CHROME_CANDIDATES = [
 /**
  * Parse CLI arguments.
  * @param {string[]} argv process arguments after node/script.
- * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean, contextTest: boolean, composerTest: boolean, composerDegradeTest: boolean, downloadPillTest: boolean, spinnerTest: boolean, dark: boolean }} options.
+ * @returns {{ url: string, out: string, wait: number, width: number, height: number, scale: number, evalExpr: string | undefined, click: string | undefined, fullPage: boolean, touchScroll: boolean, anchorTest: boolean, previewTest: boolean, subagentTest: boolean, workspaceGroupsTest: boolean, sseReconnectTest: boolean, sseWatchdogTest: boolean, modelTest: boolean, contextTest: boolean, composerTest: boolean, composerDegradeTest: boolean, downloadPillTest: boolean, spinnerTest: boolean, dark: boolean }} options.
  */
 function parseArgs(argv) {
   const options = {
@@ -46,6 +47,10 @@ function parseArgs(argv) {
     composerDegradeTest: false,
     downloadPillTest: false,
     spinnerTest: false,
+    workspaceGroupsTest: false,
+    sseReconnectTest: false,
+    sseWatchdogTest: false,
+    modelTest: false,
     dark: false,
   }
   for (const arg of argv.slice(1)) {
@@ -68,6 +73,10 @@ function parseArgs(argv) {
     else if (key === '--composer-degrade-test') options.composerDegradeTest = true
     else if (key === '--download-pill-test') options.downloadPillTest = true
     else if (key === '--spinner-test') options.spinnerTest = true
+    else if (key === '--workspace-groups-test') options.workspaceGroupsTest = true
+    else if (key === '--sse-reconnect-test') options.sseReconnectTest = true
+    else if (key === '--sse-watchdog-test') options.sseWatchdogTest = true
+    else if (key === '--model-test') options.modelTest = true
     else if (key === '--dark') options.dark = true
   }
   return options
@@ -246,8 +255,31 @@ try {
   await waitFor(() => wsEndpoint !== '', 15000)
   if (wsEndpoint === '') throw new Error('Chrome did not expose DevTools endpoint')
   const port = Number(new URL(wsEndpoint).port)
+  const mockBase = new URL(options.url).origin
+  const mockToken = new URL(options.url).searchParams.get('token') ?? 'mock-token'
+  /**
+   * 调 mock 控制路由（仅 mock gateway 测试用）。
+   * @param {'GET' | 'POST'} method 方法
+   * @param {string} apiPath 以 /mock/ 开头的路径
+   * @param {Record<string, any>} [body] 请求体
+   * @returns {Promise<any>} JSON
+   */
+  const mockApi = async (method, apiPath, body) => {
+    const response = await fetch(`${mockBase}/api/v1${apiPath}`, {
+      method,
+      headers: body === undefined
+        ? { authorization: `Bearer ${mockToken}` }
+        : { authorization: `Bearer ${mockToken}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    try {
+      return await response.json()
+    } catch {
+      return null
+    }
+  }
 
-  const initialUrl = options.downloadPillTest ? 'about:blank' : options.url
+  const initialUrl = options.downloadPillTest || options.sseWatchdogTest ? 'about:blank' : options.url
   const createResponse = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(initialUrl)}`, { method: 'PUT' })
   const target = await createResponse.json()
   const socket = new WebSocket(target.webSocketDebuggerUrl)
@@ -273,6 +305,16 @@ try {
   if (options.downloadPillTest) {
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: FAKE_NATIVE_SCRIPT })
     cdp.events.length = 0
+  }
+  if (options.sseWatchdogTest) {
+    // 看门狗半开测试：本页用 1.5s 看门狗（生产 45s），并先停掉 mock 心跳 → 无事件触发看门狗。
+    await mockApi('POST', '/mock/sse-heartbeat', { enabled: false })
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__DSH_TEST_WATCHDOG_MS__ = 1500;' })
+    cdp.events.length = 0
+  }
+  if (options.modelTest) {
+    // 0.3 风格目录：只有 groups（模型带 reasoning.efforts），验证手机端 providers/groups 兼容。
+    await mockApi('POST', '/mock/models-mode', { mode: 'groups' })
   }
   await cdp.send('Page.navigate', { url: options.url })
   await waitFor(() => cdp.events.some((event) => event.method === 'Page.loadEventFired'), 15000)
@@ -1270,6 +1312,546 @@ try {
       })
     }
   }
+  if (options.modelTest) {
+    // /models 兼容：mock 返回 0.3 风格 {groups, models[].reasoning.efforts}，验证模型名、当前标记、
+    // 思考等级（默认/当前）与切换后的 per-session model 显示。
+    const readSessionSub = async () => {
+      const result = await cdp.send('Runtime.evaluate', { expression: `document.getElementById('session-sub')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null`, returnByValue: true })
+      return result.result?.value ?? null
+    }
+    const readLabels = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `[...document.querySelectorAll('.sheet-item .sheet-item-label')].map((node) => node.textContent?.trim() ?? '')`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? []
+    }
+    const fail = (message) => { console.error(`MODEL FAILED: ${message}`); process.exitCode = 1 }
+    const initialSub = await readSessionSub()
+    console.log('MODEL-INITIAL:', JSON.stringify({ sub: initialSub }))
+    if (initialSub === null || String(initialSub).includes('DeepSeek V4.1 Flash') === false) {
+      fail(`groups 目录没有映射出当前模型名（应显示 DeepSeek V4.1 Flash）: ${String(initialSub)}`)
+    }
+    await cdp.send('Runtime.evaluate', { expression: `document.querySelector('[data-action="session-menu"]')?.click()`, returnByValue: true })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const menuLabels = await readLabels()
+    await cdp.send('Runtime.evaluate', {
+      expression: `[...document.querySelectorAll('.sheet-item')].find((node) => node.textContent?.includes('切换模型'))?.click()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 800))
+    const modelLabels = await readLabels()
+    console.log('MODEL-PICKER:', JSON.stringify({ menuLabels, modelLabels }))
+    const flashLabel = modelLabels.find((label) => String(label).includes('DeepSeek V4.1 Flash')) ?? ''
+    if (modelLabels.length !== 3 || String(flashLabel).includes('当前') === false) {
+      fail(`groups 目录的模型列表/当前标记不对: ${JSON.stringify(modelLabels)}`)
+    }
+    if (modelLabels.some((label) => String(label).includes('DeepSeek V4.1 Pro')) === false || modelLabels.some((label) => String(label).includes('Claude Sonnet 4.5')) === false) {
+      fail(`groups 目录缺少模型项: ${JSON.stringify(modelLabels)}`)
+    }
+    await cdp.send('Runtime.evaluate', {
+      expression: `[...document.querySelectorAll('.sheet-item')].find((node) => node.textContent?.includes('Claude Sonnet 4.5'))?.click()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const effortLabels = await readLabels()
+    console.log('MODEL-EFFORTS:', JSON.stringify(effortLabels))
+    if (effortLabels.length !== 2 || effortLabels.some((label) => String(label).includes('high')) === false) {
+      fail(`groups 目录的 reasoning.efforts 没有渲染思考等级选择: ${JSON.stringify(effortLabels)}`)
+    }
+    await cdp.send('Runtime.evaluate', {
+      expression: `[...document.querySelectorAll('.sheet-item')].find((node) => String(node.textContent ?? '').includes('high'))?.click()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const afterSub = await readSessionSub()
+    const detail = await mockApi('GET', '/sessions/s_3')
+    console.log('MODEL-SWITCHED:', JSON.stringify({ sub: afterSub, model: detail?.session?.model ?? null }))
+    if (afterSub === null || String(afterSub).includes('Claude Sonnet 4.5') === false) {
+      fail(`切换模型后 per-session model 显示没有更新: ${String(afterSub)}`)
+    }
+    if (detail?.session?.model?.provider !== 'anthropic' || detail?.session?.model?.model !== 'claude-sonnet-4.5' || detail?.session?.model?.reasoningEffort !== 'high') {
+      fail(`POST /model 结果不对: ${JSON.stringify(detail?.session?.model ?? null)}`)
+    }
+  }
+  if (options.sseReconnectTest) {
+    // SSE 断线 → 恢复：mock 掐断所有 SSE 连接，客户端应离线（顶部提示）→ 退避重连一次 →
+    // hello 触发 resync（sessions/当前会话详情+消息+watch），随后 online 事件立即重连且无重复定时器。
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const readSse = async () => {
+      const result = await cdp.send('Runtime.evaluate', { expression: 'window.__dshReconnectState ? window.__dshReconnectState() : null', returnByValue: true })
+      return result.result?.value ?? null
+    }
+    const readDom = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const bar = document.getElementById('offline-bar')
+          return {
+            offlineBar: bar ? { hidden: bar.hidden === true, text: (bar.textContent ?? '').replace(/\\s+/g, ' ').trim() } : null,
+            topSub: document.querySelector('.page-list .topbar-sub')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null
+          }
+        })()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const before = await readSse()
+    const mockBefore = await mockApi('GET', '/mock/state')
+    console.log('SSE-RECONNECT-BEFORE:', JSON.stringify({ local: before, sse: mockBefore?.sse, watchRequests: mockBefore?.watchRequests, sessionsRequests: mockBefore?.sessionsRequests, messagePageRequests: mockBefore?.messagePageRequests, sessionDetailRequests: mockBefore?.sessionDetailRequests }))
+    if (before === null || before.connection !== 'connected' || before.streamConnects < 1 || mockBefore?.sse == null) {
+      console.error('SSE-RECONNECT FAILED: 初始连接不是 connected（或缺少 __dshReconnectState）')
+      process.exitCode = 1
+    } else {
+      const kill = await mockApi('POST', '/mock/sse-kill', {})
+      console.log('SSE-RECONNECT-KILL:', JSON.stringify(kill))
+      if (kill === null || kill.killed < 1) {
+        console.error('SSE-RECONNECT FAILED: mock 没有可掐断的 SSE 连接')
+        process.exitCode = 1
+      }
+      let offlineState = null
+      let offlineDom = null
+      for (let index = 0; index < 20; index += 1) {
+        await sleep(60)
+        const current = await readSse()
+        if (current !== null && current.connection !== 'connected') {
+          offlineState = current
+          offlineDom = await readDom()
+          break
+        }
+      }
+      console.log('SSE-RECONNECT-OFFLINE:', JSON.stringify({ local: offlineState, dom: offlineDom }))
+      if (offlineState === null) {
+        console.error('SSE-RECONNECT FAILED: SSE 被掐断后连接状态仍误显已连接（或立刻恢复，未观察到离线状态）')
+        process.exitCode = 1
+      } else if (offlineDom === null || offlineDom.offlineBar === null || offlineDom.offlineBar.hidden === true || String(offlineDom.offlineBar.text).includes('连接') === false) {
+        console.error('SSE-RECONNECT FAILED: 断线时没有显示明确的离线提示条')
+        process.exitCode = 1
+      }
+      let recovered = null
+      for (let index = 0; index < 80; index += 1) {
+        await sleep(100)
+        const current = await readSse()
+        if (current !== null && current.connection === 'connected' && current.streamConnects >= before.streamConnects + 1 && current.hellos >= before.hellos + 1) {
+          recovered = current
+          break
+        }
+      }
+      await sleep(500)
+      const after = await readSse()
+      const domAfter = await readDom()
+      const mockAfter = await mockApi('GET', '/mock/state')
+      console.log('SSE-RECONNECT-AFTER:', JSON.stringify({
+        recovered,
+        local: after,
+        dom: domAfter,
+        sse: mockAfter?.sse,
+        watchRequests: mockAfter?.watchRequests,
+        sessionsRequests: mockAfter?.sessionsRequests,
+        messagePageRequests: mockAfter?.messagePageRequests,
+        sessionDetailRequests: mockAfter?.sessionDetailRequests
+      }))
+      if (recovered === null || after === null || after.connection !== 'connected') {
+        console.error('SSE-RECONNECT FAILED: 断线后没有自动恢复 connected')
+        process.exitCode = 1
+      } else {
+        if (after.streamConnects !== before.streamConnects + 1) {
+          console.error(`SSE-RECONNECT FAILED: 应只重建 1 条 SSE 连接（旧连接未关闭或重复定时器），before=${before.streamConnects} after=${after.streamConnects}`)
+          process.exitCode = 1
+        }
+        if (after.retryPending !== false || after.hellos < before.hellos + 1) {
+          console.error('SSE-RECONNECT FAILED: 重连后仍挂着重试定时器，或没有收到新的 hello')
+          process.exitCode = 1
+        }
+        if (after.lastReason !== 'error') {
+          console.error(`SSE-RECONNECT FAILED: 断线重连原因应为 error，实际 ${String(after.lastReason)}`)
+          process.exitCode = 1
+        }
+        if (domAfter === null || domAfter.offlineBar === null || domAfter.offlineBar.hidden !== true) {
+          console.error('SSE-RECONNECT FAILED: 重连成功后离线提示条没有隐藏')
+          process.exitCode = 1
+        }
+        if (mockAfter === null || mockAfter.sse.active !== 1 || mockAfter.sse.total !== mockBefore.sse.total + 1) {
+          console.error(`SSE-RECONNECT FAILED: mock 侧连接数异常 active=${mockAfter?.sse?.active} total=${mockAfter?.sse?.total} before=${mockBefore.sse.total}`)
+          process.exitCode = 1
+        }
+        const watchedIds = (mockAfter?.sse?.watched ?? []).flatMap((entry) => entry.watched ?? [])
+        if (watchedIds.includes('s_1') === false) {
+          console.error(`SSE-RECONNECT FAILED: 重连后没有重新 POST /watch 订阅当前会话: ${JSON.stringify(mockAfter?.sse?.watched)}`)
+          process.exitCode = 1
+        }
+        for (const key of ['watchRequests', 'sessionsRequests', 'messagePageRequests', 'sessionDetailRequests']) {
+          if (Number(mockAfter?.[key] ?? 0) <= Number(mockBefore?.[key] ?? 0)) {
+            console.error(`SSE-RECONNECT FAILED: 重连后没有重新对账（${key} 未增加）: before=${mockBefore?.[key]} after=${mockAfter?.[key]}`)
+            process.exitCode = 1
+          }
+        }
+      }
+      // offline → online：离线时明确显示；online 立即重连并清掉待执行的退避定时器（只新增 1 条连接）。
+      const onlineBase = await readSse()
+      await cdp.send('Runtime.evaluate', { expression: `window.dispatchEvent(new Event('offline')); true`, returnByValue: true })
+      await sleep(160)
+      const offlineEventState = await readSse()
+      const offlineEventDom = await readDom()
+      console.log('SSE-OFFLINE-EVENT:', JSON.stringify({ local: offlineEventState, dom: offlineEventDom }))
+      if (offlineEventState === null || offlineEventState.connection !== 'offline' || offlineEventDom?.offlineBar?.hidden !== false) {
+        console.error('SSE-OFFLINE FAILED: offline 事件后没有立即显示已断开/离线提示')
+        process.exitCode = 1
+      }
+      await cdp.send('Runtime.evaluate', { expression: `window.dispatchEvent(new Event('online')); true`, returnByValue: true })
+      let onlineState = null
+      for (let index = 0; index < 50; index += 1) {
+        await sleep(100)
+        const current = await readSse()
+        if (current !== null && current.connection === 'connected' && current.streamConnects >= onlineBase.streamConnects + 1 && current.hellos >= onlineBase.hellos + 1) {
+          onlineState = current
+          break
+        }
+      }
+      await sleep(900)
+      const onlineFinal = await readSse()
+      const onlineDom = await readDom()
+      console.log('SSE-ONLINE-EVENT:', JSON.stringify({ onlineState, final: onlineFinal, dom: onlineDom }))
+      if (onlineFinal === null || onlineFinal.connection !== 'connected' || onlineState === null) {
+        console.error('SSE-ONLINE FAILED: online 事件后没有立即重连成功')
+        process.exitCode = 1
+      } else {
+        if (onlineFinal.streamConnects !== onlineBase.streamConnects + 1 || onlineFinal.retryPending !== false || onlineFinal.lastReason !== 'online') {
+          console.error(`SSE-ONLINE FAILED: online 重连产生了重复连接/残留定时器（before=${onlineBase.streamConnects} after=${onlineFinal.streamConnects} retryPending=${onlineFinal.retryPending} reason=${onlineFinal.lastReason}）`)
+          process.exitCode = 1
+        }
+        if (onlineDom === null || onlineDom.offlineBar === null || onlineDom.offlineBar.hidden !== true) {
+          console.error('SSE-ONLINE FAILED: 重连成功后离线提示条没有隐藏')
+          process.exitCode = 1
+        }
+      }
+    }
+  }
+  if (options.sseWatchdogTest) {
+    // SSE 无心跳半开 → 看门狗：页面注入 1.5s 看门狗 + mock 停发 ping，无任何事件后应主动断开重连；
+    // 恢复 200ms 心跳后不再重复重连，且 ping 会刷新 lastEventAt。
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const readSse = async () => {
+      const result = await cdp.send('Runtime.evaluate', { expression: 'window.__dshReconnectState ? window.__dshReconnectState() : null', returnByValue: true })
+      return result.result?.value ?? null
+    }
+    let initial = null
+    for (let index = 0; index < 25; index += 1) {
+      const current = await readSse()
+      if (current !== null && current.connection === 'connected' && current.streamConnects >= 1 && current.hellos >= 1) {
+        initial = current
+        break
+      }
+      await sleep(100)
+    }
+    console.log('SSE-WATCHDOG-INITIAL:', JSON.stringify(initial))
+    if (initial === null || initial.watchdogMs !== 1500) {
+      console.error(`SSE-WATCHDOG FAILED: 初始连接异常或测试看门狗未注入（watchdogMs=${String(initial?.watchdogMs)}）`)
+      process.exitCode = 1
+    } else {
+      let sawOffline = false
+      let reconnected = null
+      const startedAt = Date.now()
+      for (let index = 0; index < 70; index += 1) {
+        await sleep(120)
+        const current = await readSse()
+        if (current === null) continue
+        if (current.connection !== 'connected') sawOffline = true
+        if (current.streamConnects >= initial.streamConnects + 1 && current.connection === 'connected' && current.hellos >= initial.hellos + 1) {
+          reconnected = current
+          break
+        }
+      }
+      const elapsed = Date.now() - startedAt
+      console.log('SSE-WATCHDOG-RECONNECTED:', JSON.stringify({ sawOffline, elapsed, reconnected }))
+      if (reconnected === null) {
+        console.error('SSE-WATCHDOG FAILED: 无心跳半开连接没有被看门狗主动断开重连')
+        process.exitCode = 1
+      } else {
+        if (sawOffline !== true) {
+          console.error('SSE-WATCHDOG FAILED: 看门狗重连前没有观察到离线状态（可能误显已连接）')
+          process.exitCode = 1
+        }
+        if (reconnected.lastReason !== 'watchdog') {
+          console.error(`SSE-WATCHDOG FAILED: 重连原因应为 watchdog，实际 ${String(reconnected.lastReason)}`)
+          process.exitCode = 1
+        }
+        // 恢复快速心跳，防止 1.5s 测试看门狗继续触发（生产 45s + 15s ping 不会循环）。
+        const hb = await mockApi('POST', '/mock/sse-heartbeat', { enabled: true, intervalMs: 200 })
+        await sleep(350)
+        const mid = await readSse()
+        const mockMid = await mockApi('GET', '/mock/state')
+        await sleep(1400)
+        const finalState = await readSse()
+        const mockFinal = await mockApi('GET', '/mock/state')
+        const domResult = await cdp.send('Runtime.evaluate', {
+          expression: `(() => { const bar = document.getElementById('offline-bar'); return { offlineBarHidden: bar === null || bar.hidden === true } })()`,
+          returnByValue: true,
+        })
+        const dom = domResult.result?.value ?? null
+        console.log('SSE-WATCHDOG-FINAL:', JSON.stringify({ hb, mid, final: finalState, mockMid: mockMid?.sse, mockFinal: mockFinal?.sse, dom }))
+        if (finalState === null || finalState.connection !== 'connected' || finalState.streamConnects !== reconnected.streamConnects || finalState.retryPending !== false) {
+          console.error(`SSE-WATCHDOG FAILED: 心跳恢复后仍出现重复重连/状态异常（retryPending=${finalState?.retryPending} connects=${finalState?.streamConnects} expected=${reconnected.streamConnects}）`)
+          process.exitCode = 1
+        }
+        if (finalState !== null && finalState.lastReason !== 'watchdog') {
+          console.error(`SSE-WATCHDOG FAILED: 重连原因被意外改写为 ${String(finalState.lastReason)}`)
+          process.exitCode = 1
+        }
+        if (mid === null || finalState === null || finalState.lastEventAt <= mid.lastEventAt) {
+          console.error('SSE-WATCHDOG FAILED: 心跳恢复后没有收到 ping（lastEventAt 未更新）')
+          process.exitCode = 1
+        }
+        if (mockFinal === null || mockFinal.sse.heartbeatEnabled !== true || mockFinal.sse.active !== 1 || mockFinal.sse.total !== mockMid?.sse?.total) {
+          console.error(`SSE-WATCHDOG FAILED: mock 侧重复重连或连接数异常 total=${mockFinal?.sse?.total} mid=${mockMid?.sse?.total} active=${mockFinal?.sse?.active}`)
+          process.exitCode = 1
+        }
+        if (dom === null || dom.offlineBarHidden !== true) {
+          console.error('SSE-WATCHDOG FAILED: 重连成功后离线提示条没有隐藏')
+          process.exitCode = 1
+        }
+        await mockApi('POST', '/mock/sse-heartbeat', { enabled: true, intervalMs: 15000 })
+      }
+    }
+  }
+  if (options.workspaceGroupsTest) {
+    // 工作区分组回归：新 Host 语义（注册组 + id:null 未分组 + 未计入会话/stray）
+    // 与旧重复组防御（同名同路径、id null/'' 重复）。要求每个组只渲染一次、不重不漏。
+    const readList = async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const groups = [...document.querySelectorAll('.ws-group:not(.ws-group-archived)')].map((section) => {
+            const sub = section.querySelector('.sub-group')
+            return {
+              id: section.getAttribute('data-group-id') ?? '',
+              title: section.querySelector('.ws-title > span')?.textContent?.trim() ?? '',
+              count: Number(section.querySelector('.ws-count')?.textContent ?? '0'),
+              rows: [...section.querySelectorAll(':scope > .session-list > .session-row')].map((row) => row.getAttribute('data-id') ?? ''),
+              sub: sub ? { ws: sub.getAttribute('data-sub-workspace') ?? '', title: sub.querySelector('.sub-group-title')?.textContent?.trim() ?? '', rendered: sub.querySelectorAll('.session-row').length } : null
+            }
+          })
+          const allRows = [...document.querySelectorAll('.session-row[data-id]')].map((row) => row.getAttribute('data-id') ?? '')
+          const footerText = document.querySelector('.list-foot')?.textContent?.trim() ?? ''
+          const footerMatch = footerText.match(/(\\d+)/)
+          return {
+            groups,
+            titles: groups.map((group) => group.title),
+            ids: groups.map((group) => group.id),
+            allRows,
+            footerText,
+            footerCount: footerMatch ? Number(footerMatch[1]) : null,
+            groupCountSum: groups.reduce((sum, group) => sum + group.count, 0),
+            archivedGroups: document.querySelectorAll('.ws-group-archived').length,
+            headingCount: document.querySelectorAll('.ws-title').length
+          }
+        })()`,
+        returnByValue: true,
+      })
+      return result.result?.value ?? null
+    }
+    const initial = await readList()
+    console.log('WORKSPACE-GROUPS-LIST:', JSON.stringify(initial))
+    const fail = (message) => { console.error(`WORKSPACE-GROUPS FAILED: ${message}`); process.exitCode = 1 }
+    if (initial === null) {
+      fail('无法读取列表分组状态')
+    } else {
+      const duplicateTitles = initial.titles.filter((title, index) => title === '' || initial.titles.indexOf(title) !== index)
+      if (duplicateTitles.length > 0) fail(`出现重复/空分组标题: ${JSON.stringify(duplicateTitles)}`)
+      if (new Set(initial.ids).size !== initial.ids.length) fail(`data-group-id 重复: ${JSON.stringify(initial.ids)}`)
+      if (initial.headingCount !== initial.groups.length) fail(`ws-title 数量(${initial.headingCount})与 ws-group 数量(${initial.groups.length})不一致`)
+      if (initial.groups.some((group) => group.id === '' || group.id === 'undefined')) fail('出现空 id 的分组（未分组 key 未归一）')
+      const ungroupedGroups = initial.groups.filter((group) => group.title === '未分组')
+      if (ungroupedGroups.length !== 1) fail(`「未分组」应唯一，实际 ${ungroupedGroups.length} 个`)
+      const ungrouped = ungroupedGroups[0] ?? null
+      if (ungrouped !== null) {
+        if (ungrouped.id !== '__ungrouped') fail(`未分组组 id 应为 __ungrouped，实际 ${ungrouped.id}`)
+        if (ungrouped.count !== 4) fail(`未分组组计数应为 4（3 普通 + 1 子代理），实际 ${ungrouped.count}`)
+        for (const id of ['s_ung_1', 's_ung_loose', 's_ung_stray']) {
+          if (ungrouped.rows.includes(id) === false) fail(`未分组组缺少会话 ${id}（rows=${JSON.stringify(ungrouped.rows)}）`)
+        }
+        if (ungrouped.sub === null || ungrouped.sub.ws !== '__ungrouped' || ungrouped.sub.title !== '子代理 1') {
+          fail(`未分组组的子代理折叠行不对: ${JSON.stringify(ungrouped.sub)}`)
+        }
+      }
+      const dupGroups = initial.groups.filter((group) => group.title === '重名项目')
+      if (dupGroups.length !== 1) fail(`同名同路径「重名项目」应只渲染 1 个组，实际 ${dupGroups.length} 个`)
+      const dup = dupGroups[0] ?? null
+      if (dup !== null) {
+        if (dup.id !== 'ws_dup_a') fail(`重名项目应保留注册组 ws_dup_a，实际 ${dup.id}`)
+        if (dup.count !== 3) fail(`重名项目计数应为 3（2 普通 + 1 子代理），实际 ${dup.count}`)
+        for (const id of ['s_dup_a', 's_dup_b']) {
+          if (dup.rows.includes(id) === false) fail(`重名项目缺少会话 ${id}（rows=${JSON.stringify(dup.rows)}）`)
+        }
+        if (dup.sub === null || dup.sub.ws !== 'ws_dup_a' || dup.sub.title !== '子代理 1') {
+          fail(`重名项目子代理折叠行不对: ${JSON.stringify(dup.sub)}`)
+        }
+      }
+      if (initial.titles.includes('数学一轮复习')) fail('只有子代理的 dir: 兜底组「数学一轮复习」不应显示')
+      if (initial.titles.includes('混合目录') === false) fail('含普通会话的 dir: 兜底组「混合目录」丢失')
+      if (initial.titles.some((title) => title.includes('stray'))) fail('registry 非空时不应为 stray 生成 cwd dir 组')
+      const expectedEmptyGroups = initial.groups.filter((group) => group.count === 0)
+      if (expectedEmptyGroups.length > 0) fail(`出现 0 个会话的空分组: ${JSON.stringify(expectedEmptyGroups.map((group) => group.title))}`)
+      if (new Set(initial.allRows).size !== initial.allRows.length) fail('收起状态下已有重复的会话行')
+      if (initial.footerCount === null || initial.footerCount !== initial.groupCountSum) {
+        fail(`footer 总数(${initial.footerCount})不等于各组计数之和(${initial.groupCountSum})`)
+      }
+    }
+    // 展开所有子代理组：验证共享分组逻辑在未分组/合并组里也能展开，且全量会话不重不漏。
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => { [...document.querySelectorAll('.sub-group > summary')].forEach((node) => node.click()); return true })()`,
+      returnByValue: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const expanded = await readList()
+    console.log('WORKSPACE-GROUPS-EXPANDED:', JSON.stringify({ footer: expanded?.footerCount, rows: expanded?.allRows.length, subGroups: expanded?.groups.filter((group) => group.sub).map((group) => `${group.id}:${group.sub.rendered}`) }))
+    if (expanded === null) {
+      fail('无法读取展开后的列表状态')
+    } else {
+      const rowsUnique = new Set(expanded.allRows)
+      if (rowsUnique.size !== expanded.allRows.length) fail('展开后出现重复会话行')
+      if (expanded.footerCount === null || expanded.footerCount !== expanded.allRows.length) {
+        fail(`展开后行数(${expanded.allRows.length})不等于 footer(${expanded.footerCount})`)
+      }
+      const ungrouped = expanded.groups.find((group) => group.title === '未分组')
+      if (ungrouped === undefined || expanded.allRows.includes('s_ung_2') === false) {
+        fail('未分组组展开后没有渲染未分组的子代理行（subagentSessionsFor 与分组逻辑不一致）')
+      }
+      const dup = expanded.groups.find((group) => group.title === '重名项目')
+      if (dup === undefined || expanded.allRows.includes('s_dup_sub') === false) {
+        fail('重名项目组展开后没有渲染合并组里的子代理行（subagentSessionsFor 与分组逻辑不一致）')
+      }
+    }
+    // 用 mock snapshot 计算可见会话全集（仅 dir: 纯子代理组整组隐藏），验证全量不丢。
+    const apiBase = new URL(options.url)
+    const token = apiBase.searchParams.get('token') ?? 'mock-token'
+    const snapshot = await fetch(`${apiBase.origin}/api/v1/sessions`, { headers: { authorization: `Bearer ${token}` } }).then((response) => response.json())
+    const visibleSessions = (snapshot.sessions ?? []).filter((session) => session.archived !== true && session.blank !== true)
+    const bySessionId = new Map(visibleSessions.map((session) => [session.id, session]))
+    const hiddenIds = new Set()
+    for (const workspace of snapshot.workspaces ?? []) {
+      if (typeof workspace.id !== 'string' || workspace.id.startsWith('dir:') === false) continue
+      const listed = (workspace.sessionIds ?? []).map((id) => bySessionId.get(id)).filter((session) => session !== undefined)
+      if (listed.length > 0 && listed.some((session) => session.subagent !== true) === false) {
+        for (const session of listed) hiddenIds.add(session.id)
+      }
+    }
+    const expectedIds = visibleSessions.filter((session) => hiddenIds.has(session.id) === false).map((session) => session.id).sort()
+    const actualIds = [...(expanded?.allRows ?? [])].sort()
+    console.log('WORKSPACE-GROUPS-COVERAGE:', JSON.stringify({ expected: expectedIds.length, actual: actualIds.length, hidden: [...hiddenIds] }))
+    if (JSON.stringify(expectedIds) !== JSON.stringify(actualIds)) {
+      const missing = expectedIds.filter((id) => actualIds.includes(id) === false)
+      const extra = actualIds.filter((id) => expectedIds.includes(id) === false)
+      fail(`展开后会话不重不漏校验失败 missing=${JSON.stringify(missing)} extra=${JSON.stringify(extra)}`)
+    }
+    // 纯函数边界（浏览器里 import 同一份 views.js）：旧 cwd 兜底、置顶、空白/归档、重复 id。
+    const unitResult = await cdp.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const views = await import('/m/js/views.js')
+        const simplify = (groups) => groups.map((group) => ({
+          id: group.id,
+          title: group.title,
+          fallback: group.fallback,
+          normal: group.normal.map((session) => session.id),
+          sub: group.subagent.map((session) => session.id)
+        }))
+        const build = (workspaces, sessions, extra = {}) => simplify(views.sessionGroups({ workspaces, sessions, ...extra }))
+        const cases = {}
+        // registry 为空：保留旧的 cwd dir: 兜底；null 会话进未分组。
+        cases.legacyCwd = build([], [
+          { id: 'a', workspaceId: 'dir:C:\\\\x', cwd: 'C:\\\\x' },
+          { id: 'b', workspaceId: 'dir:C:\\\\x', cwd: 'C:\\\\x' }
+        ])
+        // registry 为空：unlisted null 会话 → 同一个未分组。
+        cases.legacyUngrouped = build([], [
+          { id: 'a', workspaceId: null },
+          { id: 'b' },
+          { id: 'c', workspaceId: '' }
+        ])
+        // 新 Host：注册组 + id:null 未分组 + 未计入的 null / dir: stray → 不新建第二个未分组/幽灵组。
+        cases.newHost = build([
+          { id: 'ws_1', title: 'A', path: 'C:\\\\a', sessionIds: ['a'] },
+          { id: null, title: '未分组', path: null, sessionIds: ['b'] }
+        ], [
+          { id: 'a', workspaceId: 'ws_1' },
+          { id: 'b', workspaceId: null },
+          { id: 'c', workspaceId: null },
+          { id: 'd', workspaceId: 'dir:C:\\\\stray', cwd: 'C:\\\\stray' }
+        ])
+        // 旧 Host 同名同路径重复组：注册组 + dir 兜底合并，子代理也保留。
+        cases.oldDuplicate = build([
+          { id: 'ws_p', title: '项目', path: 'C:\\\\p', sessionIds: ['a'] },
+          { id: 'dir:C:\\\\p', title: '项目', path: 'C:\\\\p', sessionIds: ['b', 's'] }
+        ], [
+          { id: 'a', workspaceId: 'ws_p' },
+          { id: 'b', workspaceId: 'dir:C:\\\\p' },
+          { id: 's', workspaceId: 'dir:C:\\\\p', subagent: true, origin: 'subagent' }
+        ])
+        // id:null 与 id:'' 两个未分组 workspace → 一个组。
+        cases.nullIds = build([
+          { id: null, title: '未分组', path: null, sessionIds: ['a'] },
+          { id: '', title: '未分组', path: null, sessionIds: ['b'] }
+        ], [{ id: 'a', workspaceId: null }, { id: 'b', workspaceId: '' }])
+        // 置顶稳定前移 + 空白/归档过滤 + 重复 sessionId 只出现一次。
+        cases.filters = build([
+          { id: 'w', title: 'W', path: 'C:\\\\w', sessionIds: ['a', 'b', 'c', 'a'] },
+          { id: 'w2', title: 'W2', path: 'C:\\\\w2', sessionIds: ['c', 'd'] }
+        ], [
+          { id: 'a', pinned: false, workspaceId: 'w' },
+          { id: 'b', pinned: true, workspaceId: 'w' },
+          { id: 'c', blank: true, workspaceId: 'w' },
+          { id: 'd', archived: true, workspaceId: 'w2' }
+        ])
+        cases.showBlank = build([
+          { id: 'w', title: 'W', path: 'C:\\\\w', sessionIds: ['a', 'b', 'c'] }
+        ], [
+          { id: 'a', pinned: false },
+          { id: 'b', pinned: true },
+          { id: 'c', blank: true }
+        ], { showBlank: true })
+        return cases
+      })()`,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    const cases = unitResult.result?.value ?? null
+    console.log('WORKSPACE-GROUPS-UNIT:', JSON.stringify(cases))
+    if (cases === null) {
+      fail('无法运行 sessionGroups 纯函数边界用例')
+    } else {
+      const legacy = cases.legacyCwd ?? []
+      if (legacy.length !== 1 || legacy[0].fallback !== true || JSON.stringify(legacy[0].normal) !== JSON.stringify(['a', 'b'])) {
+        fail(`registry 为空时 cwd dir: 兜底被破坏: ${JSON.stringify(legacy)}`)
+      }
+      const legacyUngrouped = cases.legacyUngrouped ?? []
+      if (legacyUngrouped.length !== 1 || legacyUngrouped[0].id !== '__ungrouped' || JSON.stringify(legacyUngrouped[0].normal) !== JSON.stringify(['a', 'b', 'c'])) {
+        fail(`registry 为空时 null/缺省 workspaceId 会话没有归入同一未分组: ${JSON.stringify(legacyUngrouped)}`)
+      }
+      const newHost = cases.newHost ?? []
+      const newUngrouped = newHost.filter((group) => group.title === '未分组')
+      if (newHost.length !== 2 || newUngrouped.length !== 1 || JSON.stringify(newUngrouped[0].normal) !== JSON.stringify(['b', 'c', 'd'])) {
+        fail(`新 Host 未分组语义不对（应复用 id:null 组并纳入 c/d）: ${JSON.stringify(newHost)}`)
+      }
+      const oldDuplicate = cases.oldDuplicate ?? []
+      if (oldDuplicate.length !== 1 || oldDuplicate[0].id !== 'ws_p' || oldDuplicate[0].fallback !== false || JSON.stringify(oldDuplicate[0].normal) !== JSON.stringify(['a', 'b']) || JSON.stringify(oldDuplicate[0].sub) !== JSON.stringify(['s'])) {
+        fail(`旧 Host 同名同路径重复组合并不对: ${JSON.stringify(oldDuplicate)}`)
+      }
+      const nullIds = cases.nullIds ?? []
+      if (nullIds.length !== 1 || nullIds[0].id !== '__ungrouped' || JSON.stringify(nullIds[0].normal) !== JSON.stringify(['a', 'b'])) {
+        fail(`id null/'' 重复 workspace 没有合并: ${JSON.stringify(nullIds)}`)
+      }
+      const filters = cases.filters ?? []
+      const fw = filters.find((group) => group.id === 'w')
+      if (fw === undefined || JSON.stringify(fw.normal) !== JSON.stringify(['b', 'a']) || fw.normal.includes('c')) {
+        fail(`置顶排序/空白过滤不对: ${JSON.stringify(filters)}`)
+      }
+      if (JSON.stringify((filters.find((group) => group.id === 'w2') ?? {}).normal ?? null) !== JSON.stringify([])) {
+        fail('归档会话不应进入普通分组')
+      }
+      const showBlank = cases.showBlank ?? []
+      if (showBlank.length !== 1 || JSON.stringify(showBlank[0].normal) !== JSON.stringify(['b', 'a', 'c'])) {
+        fail(`showBlank 时置顶+空白显示不对: ${JSON.stringify(showBlank)}`)
+      }
+    }
+  }
   if (options.subagentTest) {
     // 子代理（subagent）会话回归：列表显示「子代理」标记；打开后只读（无 composer、无写操作入口）；
     // 普通会话不受影响。
@@ -1654,7 +2236,7 @@ try {
   fs.writeFileSync(options.out, Buffer.from(screenshot.data, 'base64'))
   console.log('TEXT:', JSON.stringify(String(textResult.result?.value ?? '').slice(0, 1200)))
   console.log('SCREENSHOT:', options.out)
-  if (options.contextTest || options.composerTest || options.spinnerTest || options.downloadPillTest) {
+  if (options.contextTest || options.composerTest || options.spinnerTest || options.downloadPillTest || options.workspaceGroupsTest || options.sseReconnectTest || options.sseWatchdogTest || options.modelTest) {
     const runtimeErrors = cdp.events.filter((event) => event.method === 'Runtime.exceptionThrown'
       || (event.method === 'Runtime.consoleAPICalled' && event.params?.type === 'error'))
     const logErrors = cdp.events.filter((event) => event.method === 'Log.entryAdded' && event.params?.entry?.level === 'error' && event.params?.entry?.source !== 'network')

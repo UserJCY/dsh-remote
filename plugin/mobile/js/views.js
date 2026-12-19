@@ -190,6 +190,179 @@ export function sessionRowHtml(session, state) {
   ].join('')
 }
 
+/** 未分组组的内部 key（Host 用 id:null / '' 表示未分组）。 */
+const UNGROUPED_GROUP_KEY = '__ungrouped'
+const UNGROUPED_GROUP_TITLE = '未分组'
+
+/**
+ * 归一化工作区路径，用于识别「同名同路径」的重复组。
+ * @param {unknown} path 路径
+ * @returns {string} key
+ */
+function workspacePathKey(path) {
+  if (typeof path !== 'string') return ''
+  const trimmed = path.trim().replace(/[\\/]+$/, '')
+  if (trimmed === '') return ''
+  return trimmed.replace(/\//g, '\\').toLowerCase()
+}
+
+/**
+ * 构建归一化后的会话分组（列表渲染与子代理展开共用，保证两边看到同一套组）。
+ *
+ * 兼容三种 Host 快照：
+ * - 新语义：注册工作区 + 一个 id:null 的「未分组」workspace；未计入任何组会话并入未分组；
+ * - 旧语义：注册工作区 uuid 与同路径 `dir:` 兜底组并存（防御性合并为一个组）；
+ * - 无 registry 的兜底：按 cwd 的 `dir:` 组保留原样。
+ * 每个会话最多进入一个组；空白会话默认隐藏、归档会话不进入分组（由归档区单独渲染）。
+ *
+ * @param {State} state 状态
+ * @returns {Array<{ id: string, title: string, fallback: boolean, normal: Record<string, any>[], subagent: Record<string, any>[] }>} 分组
+ */
+export function sessionGroups(state) {
+  const sessions = Array.isArray(state.sessions) ? state.sessions : []
+  const showBlank = state.showBlank === true
+  const isVisible = (session) => session !== null && typeof session === 'object'
+    && session.archived !== true && (showBlank || session.blank !== true)
+  /** @type {Map<string, Record<string, any>>} */
+  const byId = new Map()
+  for (const session of sessions) {
+    if (session === null || typeof session !== 'object') continue
+    const id = typeof session.id === 'string' ? session.id : ''
+    if (id !== '' && byId.has(id) === false) byId.set(id, session)
+  }
+  const rawWorkspaces = Array.isArray(state.workspaces)
+    ? state.workspaces.filter((entry) => entry !== null && typeof entry === 'object')
+    : []
+
+  /**
+   * 归一化后的 workspace 条目（按显示顺序，同组只保留一个）。
+   * @type {Array<{ key: string, title: string, fallback: boolean, pathKey: string, ids: string[] }>}
+   */
+  const entries = []
+  /** @type {Map<string, (typeof entries)[number]>} */
+  const entryByKey = new Map()
+  /** @type {Map<string, (typeof entries)[number]>} */
+  const entryBySignature = new Map()
+  /** @type {Map<string, string>} */
+  const aliasToKey = new Map()
+  for (const workspace of rawWorkspaces) {
+    const rawId = typeof workspace.id === 'string' && workspace.id !== '' ? workspace.id : ''
+    const key = rawId === '' ? UNGROUPED_GROUP_KEY : rawId
+    const fallback = key !== UNGROUPED_GROUP_KEY && key.startsWith('dir:')
+    const rawTitle = typeof workspace.title === 'string' ? workspace.title.trim() : ''
+    const title = rawTitle !== '' ? rawTitle : key === UNGROUPED_GROUP_KEY ? UNGROUPED_GROUP_TITLE : '工作区'
+    const pathKey = workspacePathKey(workspace.path)
+    const signature = pathKey === '' ? '' : `${pathKey}\u0000${title}`
+    let entry = entryByKey.get(key)
+    if (entry === undefined && signature !== '') entry = entryBySignature.get(signature)
+    if (entry === undefined && pathKey !== '') {
+      // 旧 Host 会同时给出注册工作区与同 cwd 的 dir: 兜底组（标题可能被改过）：视为同一组。
+      entry = entries.find((candidate) => candidate.pathKey === pathKey && (candidate.fallback === true || fallback === true))
+    }
+    if (entry === undefined) {
+      entry = { key, title, fallback, pathKey, ids: [] }
+      entries.push(entry)
+    } else {
+      // 注册工作区优先：先遇到 dir: 兜底、后遇到同路径注册组时升级成注册组。
+      if (fallback === false && entry.fallback === true) {
+        entry.fallback = false
+        if (rawTitle !== '') entry.title = rawTitle
+      }
+      if (entry.pathKey === '') entry.pathKey = pathKey
+    }
+    entryByKey.set(key, entry)
+    if (signature !== '' && entryBySignature.has(signature) === false) entryBySignature.set(signature, entry)
+    if (rawId !== '') aliasToKey.set(rawId, entry.key)
+    for (const id of Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []) {
+      if (typeof id === 'string' && id !== '') entry.ids.push(id)
+    }
+  }
+
+  /** @type {Array<{ id: string, title: string, fallback: boolean, normal: Record<string, any>[], subagent: Record<string, any>[] }>} */
+  const groups = []
+  /** @type {Map<string, (typeof groups)[number]>} */
+  const groupByKey = new Map()
+  /**
+   * @param {string} key 组 key
+   * @param {string} title 标题
+   * @param {boolean} fallback 是否 cwd 兜底组
+   * @returns {(typeof groups)[number]} 组
+   */
+  const ensureGroup = (key, title, fallback) => {
+    let group = groupByKey.get(key)
+    if (group === undefined) {
+      group = { id: key, title, fallback, normal: [], subagent: [] }
+      groupByKey.set(key, group)
+      groups.push(group)
+    }
+    return group
+  }
+  for (const entry of entries) ensureGroup(entry.key, entry.title, entry.fallback)
+
+  /** @type {Set<string>} */
+  const placed = new Set()
+  /** @type {Set<string>} */
+  const assigned = new Set()
+  /**
+   * @param {(typeof groups)[number]} group 组
+   * @param {Record<string, any>} session 会话
+   * @returns {void}
+   */
+  const place = (group, session) => {
+    const id = String(session.id)
+    if (placed.has(id)) return
+    placed.add(id)
+    if (isSubagentSession(session)) group.subagent.push(session)
+    else group.normal.push(session)
+  }
+
+  // 1) 按 Host 给的工作区顺序和 sessionIds 顺序入组（置顶在前由 Host 保证，随后只做稳定兜底）。
+  for (const entry of entries) {
+    const group = groupByKey.get(entry.key)
+    if (group === undefined) continue
+    for (const id of entry.ids) {
+      assigned.add(id)
+      const session = byId.get(id)
+      if (session === undefined || isVisible(session) === false) continue
+      place(group, session)
+    }
+  }
+
+  // 2) 未被任何 workspace.sessionIds 计入的会话。
+  const hasRegisteredWorkspace = entries.some((entry) => entry.key !== UNGROUPED_GROUP_KEY && entry.fallback === false)
+  for (const session of sessions) {
+    if (session === null || typeof session !== 'object') continue
+    const id = typeof session.id === 'string' ? session.id : ''
+    if (id === '' || assigned.has(id) || placed.has(id) || isVisible(session) === false) continue
+    const rawWorkspaceId = typeof session.workspaceId === 'string' && session.workspaceId !== '' ? session.workspaceId : ''
+    // 2a) workspaceId 能对上已归一化的组（包含被合并的旧 dir: 组 / 注册组）→ 直接归入。
+    const aliasKey = rawWorkspaceId === '' ? UNGROUPED_GROUP_KEY : aliasToKey.get(rawWorkspaceId)
+    if (aliasKey !== undefined && groupByKey.has(aliasKey)) {
+      place(groupByKey.get(aliasKey), session)
+      continue
+    }
+    // 2b) 新 Host 语义：未计入任何组的会话 → 同一个「未分组」组（已有 id:null 组则复用，不新建第二个）。
+    //     registry 非空时不再按 cwd 造 dir: 幽灵组。
+    if (rawWorkspaceId === '' || hasRegisteredWorkspace) {
+      place(ensureGroup(UNGROUPED_GROUP_KEY, UNGROUPED_GROUP_TITLE, false), session)
+      continue
+    }
+    // 2c) registry 为空：保留旧的 cwd `dir:` 兜底分组。
+    place(ensureGroup(rawWorkspaceId, UNGROUPED_GROUP_TITLE, rawWorkspaceId.startsWith('dir:')), session)
+  }
+
+  for (const group of groups) {
+    // 置顶会话排前（稳定排序，保持 Host 其余顺序）。
+    if (group.normal.length > 1) {
+      group.normal.sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true))
+    }
+    if (group.subagent.length > 1) {
+      group.subagent.sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0))
+    }
+  }
+  return groups
+}
+
 /**
  * 会话列表主体（不含头部）。
  * @param {State} state 状态
@@ -197,52 +370,10 @@ export function sessionRowHtml(session, state) {
  */
 export function listBodyHtml(state) {
   const sessions = state.sessions ?? []
-  const showBlank = state.showBlank === true
-  const visible = (session) => session.archived !== true && (showBlank || session.blank !== true)
   const openSet = state.subagentOpen instanceof Set ? state.subagentOpen : new Set()
-  /**
-   * 工作区分组：普通会话平铺；subagent 收进该组末尾的可折叠行。
-   * @type {Map<string, { title: string, fallback: boolean, normal: Record<string, any>[], subagent: Record<string, any>[] }>}
-   */
-  const groupsMap = new Map()
-  const ensureGroup = (id, title, fallback) => {
-    let group = groupsMap.get(id)
-    if (group === undefined) {
-      group = { title, fallback, normal: [], subagent: [] }
-      groupsMap.set(id, group)
-    }
-    return group
-  }
-  /** @type {Set<string>} */
-  const assigned = new Set()
-  for (const workspace of state.workspaces ?? []) {
-    const workspaceId = typeof workspace.id === 'string' ? workspace.id : ''
-    const group = ensureGroup(workspaceId, workspace.title ?? '工作区', workspaceId.startsWith('dir:'))
-    for (const id of workspace.sessionIds ?? []) {
-      assigned.add(id)
-      const session = sessions.find((entry) => entry.id === id)
-      if (session === undefined || visible(session) === false) continue
-      if (isSubagentSession(session)) group.subagent.push(session)
-      else group.normal.push(session)
-    }
-  }
-  // 兜底：sessions 里存在但没被任何 workspace.sessionIds 列出的会话，按 workspaceId 归组。
-  for (const session of sessions) {
-    if (assigned.has(session.id) || visible(session) === false) continue
-    const workspaceId = typeof session.workspaceId === 'string' ? session.workspaceId : ''
-    if (workspaceId !== '' && groupsMap.has(workspaceId)) {
-      const group = groupsMap.get(workspaceId)
-      if (isSubagentSession(session)) group.subagent.push(session)
-      else group.normal.push(session)
-      continue
-    }
-    const key = workspaceId !== '' ? workspaceId : '__ungrouped'
-    const group = ensureGroup(key, '未分组', workspaceId.startsWith('dir:'))
-    if (isSubagentSession(session)) group.subagent.push(session)
-    else group.normal.push(session)
-  }
+  const groups = sessionGroups(state)
   /** @type {string[]} */
-  const groups = []
+  const groupHtml = []
   let displayedCount = 0
   const subagentBlockHtml = (groupId, subs) => {
     const sorted = subs.slice().sort((left, right) => (Number(right.updatedAt) || 0) - (Number(left.updatedAt) || 0))
@@ -255,37 +386,25 @@ export function listBodyHtml(state) {
       '</details>',
     ].join('')
   }
-  const pushGroup = (groupId, title, group) => {
+  for (const group of groups) {
     const total = group.normal.length + group.subagent.length
-    if (total === 0) return
+    if (total === 0) continue
     // dir: 兜底工作区如果只有子代理，整组隐藏；真实注册工作区即使只有子代理也显示。
-    if (group.fallback === true && group.normal.length === 0) return
+    if (group.fallback === true && group.normal.length === 0) continue
     displayedCount += total
-    groups.push([
-      '<section class="ws-group">',
-      `<h2 class="ws-title"><span>${esc(title)}</span><span class="ws-count">${total}</span></h2>`,
+    groupHtml.push([
+      `<section class="ws-group" data-group-id="${esc(group.id)}">`,
+      `<h2 class="ws-title"><span>${esc(group.title)}</span><span class="ws-count">${total}</span></h2>`,
       group.normal.length > 0 ? `<ul class="session-list">${group.normal.map((session) => sessionRowHtml(session, state)).join('')}</ul>` : '',
-      group.subagent.length > 0 ? subagentBlockHtml(groupId, group.subagent) : '',
+      group.subagent.length > 0 ? subagentBlockHtml(group.id, group.subagent) : '',
       '</section>',
     ].join(''))
-  }
-  const rendered = new Set()
-  for (const workspace of state.workspaces ?? []) {
-    const workspaceId = typeof workspace.id === 'string' ? workspace.id : ''
-    const group = groupsMap.get(workspaceId)
-    if (group === undefined) continue
-    rendered.add(workspaceId)
-    pushGroup(workspaceId, workspace.title ?? '工作区', group)
-  }
-  for (const [groupId, group] of groupsMap) {
-    if (rendered.has(groupId)) continue
-    pushGroup(groupId, group.title, group)
   }
   if (state.showArchived === true) {
     const archived = sessions.filter((session) => session.archived === true)
     if (archived.length > 0) {
       displayedCount += archived.length
-      groups.push([
+      groupHtml.push([
         '<section class="ws-group ws-group-archived">',
         `<h2 class="ws-title"><span>已归档</span><span class="ws-count">${archived.length}</span></h2>`,
         `<ul class="session-list">${archived.map((session) => sessionRowHtml(session, state)).join('')}</ul>`,
@@ -295,7 +414,7 @@ export function listBodyHtml(state) {
   }
 
   const blankCount = sessions.filter((session) => session.archived !== true && session.blank === true).length
-  if (groups.length === 0) {
+  if (groupHtml.length === 0) {
     if (state.sessionsLoading === true) {
       return `<div class="list-inner" id="list-inner">
         <div class="skeleton-list">${'<div class="skeleton-row"><span class="skeleton-dot"></span><span class="skeleton-lines"><i></i><i></i></span></div>'.repeat(5)}</div>
@@ -328,7 +447,7 @@ export function listBodyHtml(state) {
   return [
     '<div class="list-inner" id="list-inner">',
     '<div class="pull-indicator" id="pull-indicator"><span>下拉刷新</span></div>',
-    groups.join(''),
+    groupHtml.join(''),
     `<div class="list-foot">共 ${displayedCount} 个会话</div>`,
     '</div>',
   ].join('')

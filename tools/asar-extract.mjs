@@ -11,7 +11,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const DEFAULT_ASAR = path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar')
+const DEFAULT_ASAR = (() => {
+  if (process.env.DSH_ASAR) return process.env.DSH_ASAR
+  const candidates = [
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DeepSeek Harness', 'resources', 'app.asar'),
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar'),
+  ]
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0]
+})()
 
 /**
  * Read the asar header and return the entry tree plus the data offset.

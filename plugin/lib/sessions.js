@@ -713,6 +713,11 @@ export class SessionService {
     const includeArchived = options.archived === true
     const rows = [...this.store.sessions.values()]
     const visible = rows.filter((row) => {
+      // DSH 0.3 side conversations (`origin:'side'`) are not sidebar rows on the
+      // desktop — its `sessionVisible` hides them like subagent children. Keep
+      // them out of the phone list as well so they can never be mistaken for an
+      // ordinary writable session; direct detail/history routes stay readable.
+      if (row.origin === 'side') return false
       // Subagent children are shown read-only; they never join the archive set.
       const archived = isSubagentSummary(row) ? false : this.store.workspaces.archived.has(row.sessionId)
       if (!includeArchived && archived) return false
@@ -753,45 +758,51 @@ export class SessionService {
       })
     }
     const ungrouped = visible.filter((row) => !assigned.has(row.sessionId))
-    // Directory fallback: this deployment often has no registered Workspace
-    // rows, so group the remaining sessions by their header cwd. Virtual
-    // workspace ids are `dir:<cwd>`; POST /sessions accepts the same id.
-    const cwdGroups = new Map()
-    const stale = []
-    for (const row of ungrouped) {
-      const cwd = typeof row.cwd === 'string' && row.cwd !== '' ? row.cwd : undefined
-      if (cwd === undefined) {
-        stale.push(row)
-        continue
-      }
-      const key = cwd.toLowerCase()
-      let group = cwdGroups.get(key)
-      if (group === undefined) {
-        group = { cwd, rows: [] }
-        cwdGroups.set(key, group)
-      }
-      group.rows.push(row)
-    }
-    const dirGroups = [...cwdGroups.values()]
-      .map((group) => {
-        const rows = [...group.rows].sort(sortSessions)
-        const title = path.win32.basename(group.cwd.replace(/[\\/]+$/, '')) || group.cwd
-        return {
-          cwd: group.cwd,
-          title,
-          updatedAt: rows.reduce((highest, row) => Math.max(highest, row.updatedAt ?? 0), 0),
-          sessionIds: rows.map((row) => row.sessionId),
+    // DSH 0.3's desktop `groupByWorkspace`: registered Workspaces keep their
+    // accounted members, and every remaining visible Session lands in ONE
+    // 「未分组」 group. The old cwd fallback now duplicates registered paths
+    // ("新建文件夹" twice), so it only runs while the registry is empty (cold
+    // start or a legacy Host that has no registered Workspace rows yet).
+    const hasRegisteredWorkspaces = this.store.workspaces.items.length > 0
+    let stale = ungrouped
+    if (!hasRegisteredWorkspaces) {
+      const cwdGroups = new Map()
+      stale = []
+      for (const row of ungrouped) {
+        const cwd = typeof row.cwd === 'string' && row.cwd !== '' ? row.cwd : undefined
+        if (cwd === undefined) {
+          stale.push(row)
+          continue
         }
-      })
-      .sort((left, right) => (right.updatedAt - left.updatedAt) || left.title.localeCompare(right.title, 'zh'))
-    for (const group of dirGroups) {
-      workspaces.push({
-        id: `dir:${group.cwd}`,
-        title: group.title,
-        path: group.cwd,
-        sessionIds: group.sessionIds,
-        kind: 'directory',
-      })
+        const key = cwd.toLowerCase()
+        let group = cwdGroups.get(key)
+        if (group === undefined) {
+          group = { cwd, rows: [] }
+          cwdGroups.set(key, group)
+        }
+        group.rows.push(row)
+      }
+      const dirGroups = [...cwdGroups.values()]
+        .map((group) => {
+          const rows = [...group.rows].sort(sortSessions)
+          const title = path.win32.basename(group.cwd.replace(/[\\/]+$/, '')) || group.cwd
+          return {
+            cwd: group.cwd,
+            title,
+            updatedAt: rows.reduce((highest, row) => Math.max(highest, row.updatedAt ?? 0), 0),
+            sessionIds: rows.map((row) => row.sessionId),
+          }
+        })
+        .sort((left, right) => (right.updatedAt - left.updatedAt) || left.title.localeCompare(right.title, 'zh'))
+      for (const group of dirGroups) {
+        workspaces.push({
+          id: `dir:${group.cwd}`,
+          title: group.title,
+          path: group.cwd,
+          sessionIds: group.sessionIds,
+          kind: 'directory',
+        })
+      }
     }
     if (stale.length > 0) {
       stale.sort(sortSessions)

@@ -18,6 +18,18 @@
 | Android SDK | `F:\Android\SDK`；JDK 21 = `F:\Program Files\Android Studio\jbr`；Gradle 9.4.1 已缓存 |
 | 真机 | 当前无（`adb devices` 为空），需要用户插 USB |
 
+## 1b. 2026-12-19 起：DSH 0.3 / DeepSeek Harness 0.3.0-rc.4（与旧版环境差异）
+
+- 安装位置改为 `C:\Users\Jerry\AppData\Local\Programs\DeepSeek Harness\resources\app.asar`（旧 `DSH NEXT` 目录已不存在）；asar 内 host 包在 `dsh/node_modules/@deepseek-ai/…`（顶层还有 Electron 自己的 `node_modules`，同名包可能不是运行版）；client bundle（`…/lib/client.js`）是 **UTF-16LE**，host 的 `lib/index.js` 仍是 UTF-8。`tools/asar-read.mjs`、`scan-asar.mjs`、`asar-extract.mjs` 已自动识别新旧路径/布局并解码 UTF-16。用新的 `dsh/node_modules/@deepseek-ai/dsh-session-controller` 等确认，不要把旧 0.2.x 的包当运行时。
+- 新 DSH 的日志目录尚未找到：旧 `~/.dsh/logs/desktop-next.log` 停在 12-19 13:48 不再更新；排障优先用活体接口/SSE/自检脚本。官方升级指南在 asar 内 `dsh/node_modules/@deepseek-ai/dsh/docs/upgrade-guide/`（index 也是 UTF-16LE，旧 0.2.2-rc.1→0.3.0-rc.4 共 19 段）。
+- `plugin_manager` 在新版已恢复正常（12-19 两次 remove/install 成功）；旧版 12-13 曾因宿主自身 `HMR transactions cannot be nested` 卡死，只能重启 DSH。
+- `plugin/client.js` 的同源面板取数在 0.3 必须带 cookie：0.3 webserver 路由默认 auth=required，`/dsh-remote/panel.json` 用 `credentials:'omit'` 会 401；已改 `same-origin`。
+- 模型目录：`sessionController.modelCatalog()` 已删除，改 `modelController.catalog()`（服务 key `modelController`，Cordis namespace `models`；`settingsController` 是兜底）；网关 `bridge.modelCatalog()` 兼容新旧。
+- 工作区语义：0.3 的 `workspace.sessionIds` 只记 accounted 会话；桌面 `groupByWorkspace` = 注册工作区 + 唯一「未分组」；不要再按 cwd 给 stray 生成 `dir:` 组（会与注册工作区重名）。桌面 `sessionVisible` 还会隐藏 `origin:'side'` 与非当前 blank 会话、默认隐藏 archived。
+- SSE：`server.setTimeout(60s)` + timeout→destroy 曾在事件循环卡顿 >60s 后补杀 SSE、空闲 keep-alive 刷 timeout 日志；现用 `requestTimeout=30min / headersTimeout=60s / keepAliveTimeout=65s / socket timeout=0`，SSE attach 再 `socket.setTimeout(0)`；心跳仍 15s ping。回归：`node tools/host-selftest.mjs --soak-sse 160`。
+- 新增移动端专项：`--workspace-groups-test`、`--sse-reconnect-test`、`--sse-watchdog-test`、`--model-test`（需 `#/session/s_3`）；mock 新增 `/mock/state`、`/mock/sse-kill`、`/mock/sse-heartbeat`、`/mock/models-mode`。
+- Gradle：12-19 本机 `~/.gradle` 缓存被清空，已从腾讯镜像补 Gradle 9.4.1 并重下 AGP/Kotlin 依赖（未改仓库 wrapper）。构建仍用 `$env:JAVA_HOME='F:\Program Files\Android Studio\jbr'`；生成的 `Android/.kotlin/` 已加入 .gitignore。
+
 ## 2. Host 插件热重载（Lead 专用）
 
 修改 `plugin/index.js` 或 `plugin/lib/**` 后**不需要重启 DSH**，由 Lead 执行：

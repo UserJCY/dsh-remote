@@ -13,7 +13,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const DEFAULT_ASAR = path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar')
+const DEFAULT_ASAR = (() => {
+  if (process.env.DSH_ASAR) return process.env.DSH_ASAR
+  const candidates = [
+    // DeepSeek Harness (0.3.0+, renamed from DSH NEXT)
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DeepSeek Harness', 'resources', 'app.asar'),
+    // DSH NEXT (legacy install layout)
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DSH NEXT', 'resources', 'app.asar'),
+  ]
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0]
+})()
 
 /**
  * Read the ASAR header and return the entry tree plus the data offset.
@@ -56,12 +65,15 @@ if (packageName === undefined || relativePath === undefined) {
   console.error('usage: node tools/asar-read.mjs <@deepseek-ai/dsh-package-or-dir> <relative-file>')
   process.exit(2)
 }
-const prefix = packageName.startsWith('node_modules/') ? packageName : `node_modules/@deepseek-ai/${packageName}`
-const target = `${prefix}/${relativePath.replace(/^\/+/, '')}`
+const prefix = packageName.startsWith('node_modules/') || packageName.startsWith('dsh/')
+  ? packageName
+  : `node_modules/@deepseek-ai/${packageName}`
+const relative = relativePath.replace(/^\/+/, '')
 const { tree, dataOffset } = readAsarHeader()
-const entry = lookup(tree, target)
+// New DeepSeek Harness archives keep the host tree under `dsh/`; legacy ones at the root.
+const entry = lookup(tree, `${prefix}/${relative}`) ?? lookup(tree, `dsh/${prefix}/${relative}`)
 if (entry === undefined) {
-  console.error(`not found in app.asar: ${target}`)
+  console.error(`not found in app.asar: ${prefix}/${relative} (also tried dsh/ prefix)`)
   process.exit(1)
 }
 const fd = fs.openSync(DEFAULT_ASAR, 'r')
